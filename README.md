@@ -1,5 +1,7 @@
 # Grok Bot Extension
 
+<p align="center"><img src="docs/icon.png" alt="Grok Bot Extension icon" width="128"></p>
+
 [![ci](https://github.com/jm-avila/grok-bot-extension/actions/workflows/ci.yml/badge.svg)](https://github.com/jm-avila/grok-bot-extension/actions/workflows/ci.yml)
 
 Let an AI agent drive **your everyday Chrome**, the profile where you're already signed in, from the command line.

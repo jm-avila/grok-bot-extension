@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.3.1
+
+- New extension icon (black rounded square with a white lightning-bolt cursor) in extension/icons/, used for the extension and the toolbar button, and shown at the top of the README.
+
 ## 0.3.0
 
 One name everywhere: the CLI is `grok-chrome`, the default folder `~/.grok-chrome`, the variables `GROK_CHROME_HOME` / `GROK_CHROME_JSON` / `GROK_CHROME_FORCE`, and the native host `com.grok.chrome_bridge`. After updating, re-run `install.sh` and follow what it prints (reload the extension, or load it again if its folder moved).

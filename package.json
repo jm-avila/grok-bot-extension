@@ -1,6 +1,6 @@
 {
   "name": "grok-bot-extension",
-  "version": "0.3.0",
+  "version": "0.3.1",
   "private": true,
   "description": "Let a local AI agent drive your everyday, signed-in Chrome.",
   "license": "MIT",

@@ -4,7 +4,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import os from 'node:os';
 
-export const VERSION = '0.3.0';
+export const VERSION = '0.3.1';
 // Bumped when host <-> extension messages change. `grok-chrome status` warns on a mismatch
 // (usually: the extension was not reloaded after an update).
 export const PROTOCOL = 2;
