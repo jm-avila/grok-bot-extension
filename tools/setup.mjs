@@ -1,6 +1,6 @@
-// Ed Bridge setup helper (run by install.sh with an absolute node path).
-// - creates the extension signing key ($ED_CHROME_HOME/key.pem, mode 600) if missing
-// - injects the public key into the extension manifest so the extension ID is stable
+// Grok Bot Extension (formerly Ed Bridge) setup helper, run by install.sh with an absolute node path.
+// - creates the extension signing key (<home>/key.pem, mode 600) if missing
+// - injects the public key into the copied extension manifest so the extension ID is stable
 // - computes the extension ID the same way Chrome does
 // - writes the native messaging host manifest(s) allowing only that ID
 import fs from 'node:fs';
@@ -8,9 +8,10 @@ import path from 'node:path';
 import crypto from 'node:crypto';
 import { fileURLToPath } from 'node:url';
 
-const HOST_NAME = 'com.ed.chrome_bridge';
+// Kept from Ed Bridge so existing installs and loaded extensions keep working.
+export const HOST_NAME = 'com.ed.chrome_bridge';
 
-function parseArgs(argv) {
+export function parseArgs(argv) {
   const o = { nmDirs: [] };
   for (let i = 0; i < argv.length; i++) {
     const k = argv[i], v = argv[i + 1];
@@ -30,7 +31,7 @@ export function extensionId(spkiDer) {
     .split('').map((c) => String.fromCharCode(97 + parseInt(c, 16))).join('');
 }
 
-function loadOrCreateKey(home) {
+export function loadOrCreateKey(home) {
   const pemPath = path.join(home, 'key.pem');
   let created = false;
   if (!fs.existsSync(pemPath)) {
@@ -47,35 +48,42 @@ function loadOrCreateKey(home) {
   return { der, created, pemPath };
 }
 
-function main() {
-  const o = parseArgs(process.argv.slice(2));
-  const { der, created, pemPath } = loadOrCreateKey(o.home);
-  const id = extensionId(der);
-
-  // Inject "key" (public key, base64 SPKI DER) right after minimum_chrome_version.
-  const mPath = path.join(o.extDir, 'manifest.json');
-  const m = JSON.parse(fs.readFileSync(mPath, 'utf8'));
-  const withKey = {};
-  for (const [k, v] of Object.entries(m)) {
+// Returns a copy of the manifest with "key" (base64 SPKI DER) right after minimum_chrome_version.
+export function withKey(manifest, der) {
+  const out = {};
+  for (const [k, v] of Object.entries(manifest)) {
     if (k === 'key') continue;
-    withKey[k] = v;
-    if (k === 'minimum_chrome_version') withKey.key = der.toString('base64');
+    out[k] = v;
+    if (k === 'minimum_chrome_version') out.key = der.toString('base64');
   }
-  if (!withKey.key) withKey.key = der.toString('base64');
-  fs.writeFileSync(mPath, JSON.stringify(withKey, null, 2) + '\n');
+  if (!out.key) out.key = der.toString('base64');
+  return out;
+}
 
-  const hostManifest = {
+export function hostManifest(id, hostPath) {
+  return {
     name: HOST_NAME,
-    description: 'Ed Bridge native host',
-    path: o.hostPath,
+    description: 'Grok Bot Extension native host (formerly Ed Bridge)',
+    path: hostPath,
     type: 'stdio',
     allowed_origins: ['chrome-extension://' + id + '/'],
   };
+}
+
+export function main(argv = process.argv.slice(2)) {
+  const o = parseArgs(argv);
+  const { der, created, pemPath } = loadOrCreateKey(o.home);
+  const id = extensionId(der);
+
+  const mPath = path.join(o.extDir, 'manifest.json');
+  const m = JSON.parse(fs.readFileSync(mPath, 'utf8'));
+  fs.writeFileSync(mPath, JSON.stringify(withKey(m, der), null, 2) + '\n');
+
   const written = [];
   for (const dir of o.nmDirs) {
     fs.mkdirSync(dir, { recursive: true });
     const f = path.join(dir, HOST_NAME + '.json');
-    fs.writeFileSync(f, JSON.stringify(hostManifest, null, 2) + '\n');
+    fs.writeFileSync(f, JSON.stringify(hostManifest(id, o.hostPath), null, 2) + '\n');
     written.push(f);
   }
   fs.writeFileSync(path.join(o.home, 'extension-id.txt'), id + '\n');
