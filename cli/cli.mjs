@@ -1,118 +1,188 @@
-// ed-chrome CLI: talks to the Ed Bridge native host over $ED_CHROME_HOME/bridge.sock (default ~/.ed-chrome)
+// ed-chrome CLI (Grok Bot Extension, formerly Ed Bridge): talks to the native host over <home>/bridge.sock.
+// Home: $GROK_BRIDGE_HOME, else $ED_CHROME_HOME, else ~/.ed-chrome.
 import net from 'node:net';
 import fs from 'node:fs';
 import path from 'node:path';
-import os from 'node:os';
+import { fileURLToPath } from 'node:url';
+import { resolveHome, PROTOCOL } from '../host/protocol.mjs';
 
-const DIR = process.env.ED_CHROME_HOME || path.join(os.homedir(), '.ed-chrome');
-const SOCK = path.join(DIR, 'bridge.sock');
-const NOT_CONNECTED = 'Ed Bridge is not connected (no socket at ' + SOCK + ').\n' +
-  'Load/enable the Ed Bridge extension in chrome://extensions (Developer mode -> Load unpacked -> ' + path.join(DIR, 'extension') + '), or reload it.';
-const USAGE = [
-  'usage: ed-chrome <command> [args]',
-  '  status                         socket up? extension connected?',
-  '  tabs                           list tabs (id, window, active, title, url)',
-  '  open <url>                     open url in a new background tab',
-  '  goto <tabId> <url>             navigate a tab and wait for load',
-  '  activate <tabId>               bring a tab to front',
-  '  close <tabId>                  close a tab',
-  '  text <tabId>                   page innerText (~15k chars max)',
-  '  snapshot <tabId>               interactive elements with selectors',
-  '  click <tabId> <selector>       click (CDP mouse, falls back to el.click())',
-  '  type <tabId> <selector> <text> focus + insert text',
-  '  press <tabId> <key>            Enter, Tab, Escape, Backspace, Arrow*, ...',
-  '  eval <tabId> <js>              Runtime.evaluate (awaits promises)',
-  '  screenshot <tabId> [path]      save PNG (works on background tabs; default ' + path.join(DIR, 'shots') + ')',
-  'env ED_JSON=1 prints raw JSON results.',
+export const USAGE = [
+  'usage: ed-chrome <command> [flags] [args]      (alias: grok-bridge)',
+  '  status                           socket up? extension connected? paused?',
+  '  tabs                             list tabs: id, window, flags (* active, A opened by the agent), title, url',
+  '  open [--id] <url>                open url in a new background tab (--id: print only the tab id)',
+  '  goto <tabId> <url>               navigate a tab and wait for load',
+  '  activate <tabId>                 bring a tab to the front',
+  '  close <tabId>                    close a tab',
+  '  text <tabId>                     page innerText (~15k chars max)',
+  '  snapshot <tabId>                 interactive elements with selectors',
+  '  click <tabId> <selector>         click (CDP mouse, falls back to el.click())',
+  '  type [--clear] <tabId> <selector> <text|->   focus + insert text (- reads stdin; --clear empties the field first)',
+  '  press <tabId> <key>              Enter, Tab, Escape, Backspace, Arrow*, a char; modifiers: Control+a, Shift+Tab, Meta+Enter',
+  '  eval <tabId> <js|->              Runtime.evaluate, awaits promises (- reads the script from stdin)',
+  '  screenshot <tabId> [path]        save PNG (mode 600; works on background tabs)',
+  'flags: --force (or ED_FORCE=1) acts on a tab the agent did not open. Only with the user\'s permission.',
+  '       --  ends flag parsing.',
+  'env:   ED_JSON=1 prints raw JSON results. GROK_BRIDGE_HOME / ED_CHROME_HOME set the install dir.',
 ].join('\n');
 
-function die(msg, code) { process.stderr.write(msg + '\n'); process.exit(code == null ? 1 : code); }
+export class UsageError extends Error {}
 
-function request(cmd, args) {
+const FLAGS = new Set(['--force', '--id', '--clear']);
+// Any non-empty value except 0/false/no/off (Ed Bridge 0.1 treated every non-empty ED_JSON as on, even "0").
+const isOn = (v) => !!v && !/^(0|false|no|off)$/i.test(v);
+
+// argv: everything after the command name's process args. Returns { cmd, args, opts }.
+export function parseArgs(argv, { env = {}, readStdin = () => fs.readFileSync(0, 'utf8') } = {}) {
+  const cmd = argv[0];
+  const flags = new Set();
+  const a = [];
+  let flagsDone = false;
+  for (const x of argv.slice(1)) {
+    if (!flagsDone && x === '--') { flagsDone = true; continue; }
+    if (!flagsDone && FLAGS.has(x)) { flags.add(x); continue; }
+    a.push(x);
+  }
+  const need = (n) => { if (a.length < n) throw new UsageError(USAGE); };
+  const tab = (v) => {
+    if (!/^\d+$/.test(String(v))) throw new UsageError('tabId must be a non-negative integer (see: ed-chrome tabs), got ' + JSON.stringify(v));
+    return Number(v);
+  };
+  const textArg = (rest) => (rest.length === 1 && rest[0] === '-') ? readStdin() : rest.join(' ');
+  let args = {};
+  switch (cmd) {
+    case 'status': case 'tabs': break;
+    case 'open': need(1); args = { url: a[0] }; break;
+    case 'goto': need(2); args = { tabId: tab(a[0]), url: a[1] }; break;
+    case 'activate': case 'close': case 'text': case 'snapshot': case 'screenshot':
+      need(1); args = { tabId: tab(a[0]) }; break;
+    case 'click': need(2); args = { tabId: tab(a[0]), selector: a.slice(1).join(' ') }; break;
+    case 'type': need(3); args = { tabId: tab(a[0]), selector: a[1], text: textArg(a.slice(2)) }; break;
+    case 'press': need(2); args = { tabId: tab(a[0]), key: a[1] }; break;
+    case 'eval': {
+      need(2);
+      args = { tabId: tab(a[0]), js: textArg(a.slice(1)) };
+      if (!args.js.trim()) throw new UsageError('eval: empty script');
+      break;
+    }
+    default: throw new UsageError('unknown command: ' + cmd + '\n' + USAGE);
+  }
+  if (flags.has('--clear')) {
+    if (cmd !== 'type') throw new UsageError('--clear only applies to type');
+    args.clear = true;
+  }
+  if (flags.has('--id') && cmd !== 'open') throw new UsageError('--id only applies to open');
+  const force = flags.has('--force') || isOn(env.ED_FORCE) || isOn(env.GROK_BRIDGE_FORCE);
+  if (force && 'tabId' in args) args.force = true;
+  return { cmd, args, opts: { idOnly: flags.has('--id'), out: cmd === 'screenshot' ? a[1] : undefined } };
+}
+
+export function notConnected(home, sock) {
+  return 'Grok Bot Extension is not connected (no socket at ' + sock + ').\n' +
+    'Enable or reload "Grok Bot Extension" in chrome://extensions (Developer mode -> Load unpacked -> ' +
+    path.join(home, 'extension') + ' or your --extension-dir).';
+}
+
+// One request over the socket. Rejects on: no socket, connection close without a reply, bad reply, timeout.
+export function request(sockPath, cmd, args, { timeoutMs = 120000, home = path.dirname(sockPath) } = {}) {
   return new Promise((resolve, reject) => {
-    if (!fs.existsSync(SOCK)) return reject(new Error(NOT_CONNECTED));
-    const sock = net.createConnection(SOCK);
+    if (!fs.existsSync(sockPath)) return reject(new Error(notConnected(home, sockPath)));
+    const sock = net.createConnection(sockPath);
     let buf = '';
-    const timer = setTimeout(() => { sock.destroy(); reject(new Error('timed out waiting for Ed Bridge')); }, 120000);
+    let settled = false;
+    const finish = (err, val) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      sock.destroy();
+      if (err) reject(err); else resolve(val);
+    };
+    const timer = setTimeout(() => finish(new Error('timed out waiting for the Grok Bot Extension host')), timeoutMs);
     sock.setEncoding('utf8');
     sock.on('connect', () => sock.write(JSON.stringify({ id: 1, cmd, args }) + '\n'));
     sock.on('data', (d) => {
       buf += d;
       const i = buf.indexOf('\n');
-      if (i >= 0) { clearTimeout(timer); sock.end(); resolve(JSON.parse(buf.slice(0, i))); }
+      if (i < 0) return;
+      let msg;
+      try { msg = JSON.parse(buf.slice(0, i)); } catch (e) { finish(new Error('bad reply from the host: ' + buf.slice(0, 200))); return; }
+      finish(null, msg);
     });
+    sock.on('close', () => finish(new Error('the host closed the connection without replying (extension reloaded or host restarted?). Run: ed-chrome status')));
     sock.on('error', (e) => {
-      clearTimeout(timer);
-      if (e.code === 'ENOENT' || e.code === 'ECONNREFUSED') reject(new Error(NOT_CONNECTED + '\n(' + e.code + ': stale socket?)'));
-      else reject(e);
+      if (e.code === 'ENOENT' || e.code === 'ECONNREFUSED') finish(new Error(notConnected(home, sockPath) + '\n(' + e.code + ': stale socket?)'));
+      else finish(e);
     });
   });
 }
 
-function tabArg(v) {
-  const n = Number(v);
-  if (!Number.isInteger(n)) die('tabId must be an integer (see: ed-chrome tabs)');
-  return n;
-}
+function die(msg, code) { process.stderr.write(msg + '\n'); process.exit(code == null ? 1 : code); }
 
-const argv = process.argv.slice(2);
-const cmd = argv[0];
-const a = argv.slice(1);
-if (!cmd || cmd === '-h' || cmd === '--help' || cmd === 'help') { console.log(USAGE); process.exit(cmd ? 0 : 1); }
+export async function main(argv = process.argv.slice(2), env = process.env) {
+  const HOME = resolveHome(env);
+  const SOCK = path.join(HOME, 'bridge.sock');
+  if (!argv[0] || ['-h', '--help', 'help'].includes(argv[0])) { console.log(USAGE); process.exit(argv[0] ? 0 : 1); }
+  let parsed;
+  try { parsed = parseArgs(argv, { env }); } catch (e) { die(e.message, 1); }
+  const { cmd, args, opts } = parsed;
 
-const need = (n) => { if (a.length < n) die(USAGE); };
-let args = {};
-switch (cmd) {
-  case 'status': case 'tabs': break;
-  case 'open': need(1); args = { url: a[0] }; break;
-  case 'goto': need(2); args = { tabId: tabArg(a[0]), url: a[1] }; break;
-  case 'activate': case 'close': case 'text': case 'snapshot': need(1); args = { tabId: tabArg(a[0]) }; break;
-  case 'click': need(2); args = { tabId: tabArg(a[0]), selector: a.slice(1).join(' ') }; break;
-  case 'type': need(3); args = { tabId: tabArg(a[0]), selector: a[1], text: a.slice(2).join(' ') }; break;
-  case 'press': need(2); args = { tabId: tabArg(a[0]), key: a[1] }; break;
-  case 'eval': need(2); args = { tabId: tabArg(a[0]), js: a.slice(1).join(' ') }; break;
-  case 'screenshot': need(1); args = { tabId: tabArg(a[0]) }; break;
-  default: die('unknown command: ' + cmd + '\n' + USAGE);
-}
+  let res;
+  try { res = await request(SOCK, cmd, args, { home: HOME }); } catch (e) { die(e.message, cmd === 'status' ? 2 : 1); }
+  if (!res || !res.ok) die('error: ' + (res ? res.error : 'empty reply'));
+  const r = res.result;
 
-let res;
-try { res = await request(cmd, args); } catch (e) { die(e.message, cmd === 'status' ? 2 : 1); }
-if (!res.ok) die('error: ' + res.error);
-const r = res.result;
+  if (r && r.timedOut) process.stderr.write('warning: page still ' + (r.status || 'loading') + ' after the load timeout; continuing\n');
+  if (cmd === 'open' && opts.idOnly) { console.log(r.id); return; }
+  if ((isOn(env.ED_JSON) || isOn(env.GROK_BRIDGE_JSON)) && cmd !== 'screenshot') { console.log(JSON.stringify(r, null, 2)); return; }
 
-if (process.env.ED_JSON && cmd !== 'screenshot') { console.log(JSON.stringify(r, null, 2)); process.exit(0); }
-
-switch (cmd) {
-  case 'status': {
-    console.log('socket: up (' + SOCK + ', host pid ' + r.host.pid + ', since ' + r.host.startedAt + ')');
-    if (r.extension.connected) console.log('extension: connected (Ed Bridge v' + r.extension.version + ', debugger attached to ' + r.extension.attachedTabs.length + ' tab(s))');
-    else { console.log('extension: NOT responding (' + r.extension.error + ')'); process.exit(2); }
-    break;
-  }
-  case 'tabs':
-    for (const t of r) console.log([t.id, 'w' + t.windowId, t.active ? '*' : ' ', (t.title || '').slice(0, 70), t.url].join('\t'));
-    break;
-  case 'text':
-    console.log('# ' + r.title + '\n# ' + r.url + (r.truncated ? '\n# (truncated ' + r.length + ' -> 15000 chars)' : '') + '\n');
-    console.log(r.text);
-    break;
-  case 'snapshot':
-    console.log('# ' + r.title + '\n# ' + r.url + '\n# ' + r.count + ' elements (~ = offscreen)');
-    for (const e of r.elements) console.log('[' + e.i + ']' + (e.inView ? ' ' : '~') + e.role + ' "' + e.name + '"  ' + e.selector + (e.href ? '  -> ' + e.href : ''));
-    break;
-  case 'screenshot': {
-    let out;
-    if (a[1]) out = path.resolve(a[1]);
-    else {
-      const shots = path.join(DIR, 'shots');
-      fs.mkdirSync(shots, { recursive: true });
-      out = path.join(shots, 'tab' + args.tabId + '-' + new Date().toISOString().replace(/[:.]/g, '-') + '.png');
+  switch (cmd) {
+    case 'status': {
+      const h = r.host, x = r.extension;
+      console.log('socket: up (' + SOCK + ', host pid ' + h.pid + ', since ' + h.startedAt + ', protocol ' + (h.protocol || 1) + ')');
+      if (!x.connected) { console.log('extension: NOT responding (' + x.error + ')'); process.exit(2); }
+      console.log('extension: connected (Grok Bot Extension v' + x.version + ', protocol ' + (x.protocol || 1) +
+        ', debugger attached to ' + (x.attachedTabs || []).length + ' tab(s), agent tabs: ' + (x.agentTabs ? x.agentTabs.length : '?') + ')');
+      if (x.browser) console.log('browser: ' + x.browser);
+      if ((x.protocol || 1) !== (h.protocol || PROTOCOL)) {
+        process.stderr.write('warning: extension protocol ' + (x.protocol || 1) + ' != host protocol ' + (h.protocol || PROTOCOL) +
+          '. Reload the extension in chrome://extensions after updating.\n');
+      }
+      if (x.paused) {
+        console.log('state: PAUSED by the user. Ask them to click the Grok Bot Extension toolbar button to resume.');
+        process.exit(3);
+      }
+      console.log('state: active');
+      break;
     }
-    const bytes = Buffer.from(r.data, 'base64');
-    fs.writeFileSync(out, bytes);
-    console.log('saved ' + out + ' (' + bytes.length + ' bytes)');
-    break;
+    case 'tabs':
+      for (const t of r) console.log([t.id, 'w' + t.windowId, (t.active ? '*' : ' ') + (t.agent ? 'A' : ' '), (t.title || '').slice(0, 70), t.url].join('\t'));
+      break;
+    case 'text':
+      console.log('# ' + r.title + '\n# ' + r.url + (r.truncated ? '\n# (truncated ' + r.length + ' -> 15000 chars)' : '') + '\n');
+      console.log(r.text);
+      break;
+    case 'snapshot':
+      console.log('# ' + r.title + '\n# ' + r.url + '\n# ' + r.count + ' elements (~ = offscreen)');
+      for (const e of r.elements) console.log('[' + e.i + ']' + (e.inView ? ' ' : '~') + e.role + ' "' + e.name + '"  ' + e.selector + (e.href ? '  -> ' + e.href : ''));
+      break;
+    case 'screenshot': {
+      let out;
+      if (opts.out) out = path.resolve(opts.out);
+      else {
+        const shots = path.join(HOME, 'shots');
+        fs.mkdirSync(shots, { recursive: true, mode: 0o700 });
+        out = path.join(shots, 'tab' + args.tabId + '-' + new Date().toISOString().replace(/[:.]/g, '-') + '.png');
+      }
+      const bytes = Buffer.from(r.data, 'base64');
+      fs.writeFileSync(out, bytes, { mode: 0o600 });
+      fs.chmodSync(out, 0o600); // an existing file keeps its old mode otherwise
+      console.log('saved ' + out + ' (' + bytes.length + ' bytes)');
+      break;
+    }
+    default:
+      console.log(typeof r === 'string' ? r : JSON.stringify(r, null, 2));
   }
-  default:
-    console.log(typeof r === 'string' ? r : JSON.stringify(r, null, 2));
 }
+
+const self = fs.realpathSync(fileURLToPath(import.meta.url));
+if (process.argv[1] && fs.existsSync(process.argv[1]) && fs.realpathSync(process.argv[1]) === self) await main();
