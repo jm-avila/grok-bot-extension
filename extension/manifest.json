@@ -1,9 +1,9 @@
 {
   "manifest_version": 3,
-  "name": "Ed Bridge",
-  "version": "0.1.0",
-  "description": "Lets a local AI agent drive this browser through a native messaging host on this computer.",
-  "minimum_chrome_version": "116",
+  "name": "Grok Bot Extension",
+  "version": "0.2.0",
+  "description": "Lets a local AI agent drive this browser through a native messaging host on this computer (formerly Ed Bridge).",
+  "minimum_chrome_version": "120",
   "permissions": [
     "debugger",
     "tabs",
@@ -15,6 +15,9 @@
   "host_permissions": [
     "<all_urls>"
   ],
+  "action": {
+    "default_title": "Grok Bot Extension"
+  },
   "background": {
     "service_worker": "background.js",
     "type": "module"
