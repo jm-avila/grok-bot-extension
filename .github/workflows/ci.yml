@@ -1,0 +1,37 @@
+name: ci
+on: [push, pull_request]
+permissions: { contents: read }
+
+jobs:
+  test:
+    strategy:
+      fail-fast: false
+      matrix: { os: [ubuntu-latest, macos-latest], node: [18, 20, 22] }
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with: { node-version: "${{ matrix.node }}" }
+      - name: syntax
+        run: |
+          for f in $(git ls-files '*.mjs' '*.js'); do node --check "$f"; done
+          bash -n install.sh uninstall.sh
+      - name: manifest is valid JSON and has no key
+        run: node -e 'const m=require("./extension/manifest.json"); if (m.key) { console.error("manifest.json must not contain a key"); process.exit(1) }'
+      - name: tests
+        run: node --test test/
+
+  lint:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - run: shellcheck install.sh uninstall.sh # preinstalled on ubuntu runners
+
+  secrets:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: no private keys or key files are tracked
+        run: |
+          if git grep -nE 'BEGIN (RSA |EC |OPENSSH )?PRIVATE KEY' -- .; then echo "private key material is tracked"; exit 1; fi
+          if git ls-files | grep -E '\.(pem|der|key)$'; then echo "key files are tracked"; exit 1; fi

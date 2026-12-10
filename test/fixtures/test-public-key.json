@@ -1,0 +1,5 @@
+{
+  "note": "Test-only RSA PUBLIC key (SPKI DER, base64). No private key exists for it in this repo.",
+  "spki": "MIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEA2tCXhj13mAjF+r4TYQZRbC55wIlPvJdTyy+UzX9pFak3WGbIzaw/mU2rKngCAPZv/G0AMSUaQa0Mgmub+nX/5P4oXdRGWHLbD87Cv2KWb+i3f3zFvul14ya9UC+33LnBs/1KrWE+4Q86WCTeibGEa5+csqB4V1Z+qahGO8wDTnGPB7408PeAJHWCGKu8V993xi49ToKbUqBKTcVhxcd5YukfOur1qzTRwp9/SRF7FVKIBlFw5QaqCiKdUmkmUEwq5Ho+OreVpyDCZ5XbmFAVgozNVFORbdkhNArKE7pcbzXIT9i5fsvjpQdHiFtdV7Cn5KmapXdkeUj+5Ku6YwKCnQIDAQAB",
+  "id": "emheaghcdnepcpomoblgbialhljjmabf"
+}
