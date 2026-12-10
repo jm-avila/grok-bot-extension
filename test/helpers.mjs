@@ -1,12 +1,23 @@
-// Shared test helpers. Everything runs in throwaway dirs under os.tmpdir(); nothing touches ~/.ed-chrome
-// or a real browser's native-messaging directory.
+// Shared test helpers. Everything runs in throwaway dirs under os.tmpdir(); nothing touches a real
+// install folder or a real browser's native-messaging directory.
 import fs from 'node:fs';
+import { spawnSync } from 'node:child_process';
 import os from 'node:os';
 import path from 'node:path';
 import net from 'node:net';
 import { fileURLToPath } from 'node:url';
 
-export const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
+import { LEGACY_ENV } from '../host/protocol.mjs';
+
+// process.env with every GROK_CHROME_* variable (and its legacy name) cleared, plus `extra`.
+export function cleanEnv(extra = {}) {
+  const env = Object.assign({}, process.env, { NODE: '', XDG_CONFIG_HOME: '' });
+  for (const k of Object.keys(env)) if (k.startsWith('GROK_CHROME_')) env[k] = '';
+  for (const k of Object.values(LEGACY_ENV)) env[k] = '';
+  return Object.assign(env, extra);
+}
+
+export const ROOT =path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 
 // Short prefix: Unix socket paths are limited to ~104 bytes on macOS.
 export function tmpDir(t, prefix = 'gbe-') {
@@ -53,3 +64,28 @@ export function rpc(sock, obj, { raw } = {}) {
 }
 
 export function mode(p) { return fs.statSync(p).mode & 0o777; }
+
+// ---- install.sh / uninstall.sh in a sandbox: temp HOME, temp prefix, temp --nm-dir ----
+export function sh(script, args, env) {
+  const r = spawnSync('bash', [path.join(ROOT, script), ...args], {
+    encoding: 'utf8',
+    env: cleanEnv(env),
+  });
+  return { code: r.status, out: r.stdout, err: r.stderr };
+}
+
+export function sandbox(t) {
+  const d = tmpDir(t);
+  const home = path.join(d, 'home');
+  fs.mkdirSync(home);
+  const s = { d, home, prefix: path.join(home, '.grok-chrome'), nm: path.join(d, 'nm'), bin: path.join(d, 'bin'), env: { HOME: home } };
+  s.install = (...extra) => sh('install.sh', ['--prefix', s.prefix, '--nm-dir', s.nm, '--node', process.execPath, ...extra], s.env);
+  s.uninstall = (...extra) => sh('uninstall.sh', ['--prefix', s.prefix, '--nm-dir', s.nm, ...extra], s.env);
+  return s;
+}
+
+// A key.pem holding only the test fixture's PUBLIC key: setup.mjs derives the same ID from it.
+export const FIXTURE = JSON.parse(fs.readFileSync(path.join(ROOT, 'test/fixtures/test-public-key.json'), 'utf8'));
+export const PUBLIC_PEM = '-----BEGIN PUBLIC KEY-----\n' + FIXTURE.spki.match(/.{1,64}/g).join('\n') + '\n-----END PUBLIC KEY-----\n';
+export const idOf = (out) => (out.match(/^EXTENSION_ID=([a-p]{32})$/m) || [])[1];
+export const treeSnapshot = (dir) => fs.readdirSync(dir, { recursive: true }).sort();

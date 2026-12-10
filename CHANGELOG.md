@@ -1,12 +1,21 @@
 # Changelog
 
-## 0.2.0
+## 0.3.0
 
-Renamed **Ed Bridge** to **Grok Bot Extension** (repo `jm-avila/grok-bot-extension`). Existing installs keep working: the `ed-chrome` CLI, `~/.ed-chrome`, `ED_CHROME_HOME`, `ED_JSON`, the native host name `com.ed.chrome_bridge` and the extension ID (from your `key.pem`) are unchanged. After updating, re-run `install.sh` and click **reload** on the extension card.
+One name everywhere: the CLI is `grok-chrome`, the default folder `~/.grok-chrome`, the variables `GROK_CHROME_HOME` / `GROK_CHROME_JSON` / `GROK_CHROME_FORCE`, and the native host `com.grok.chrome_bridge`. After updating, re-run `install.sh` and follow what it prints (reload the extension, or load it again if its folder moved).
+
+- Renamed from the pre-release name (Ed Bridge / ed-chrome); install.sh migrates old installs automatically.
+- install.sh moves a previous install folder to the new one (same `key.pem`, so the same extension ID), removes the old host registration from every browser, replaces old command links, and refuses to merge when both folders exist. It checks that the extension ID is unchanged and aborts before changing anything if it would change.
+- Fixed: install.sh refused an earlier hand-built install folder without an install marker ("not empty and not an install").
+- A previously installed extension folder (with or without its marker) is updated in place when it carries your key.
+- uninstall.sh also removes registrations and links left by earlier versions.
+- New `install.sh --migrate-from DIR` for a previous install in a non-default folder.
+
+## 0.2.0
 
 ### Safety
 
-- The agent can only read or act on tabs it opened with `open`. Other tabs need `--force` / `ED_FORCE=1`.
+- The agent can only read or act on tabs it opened with `open`. Other tabs need `--force`.
 - Cancel on the debugging bar now pauses the bridge until you click the toolbar button. Previously the next command silently re-attached. The toolbar button also pauses and resumes. Badge: `ON`, `OFF`, `!`, `IDLE`.
 - install.sh refuses `/`, `$HOME`, shallow paths, the repo itself and non-empty foreign directories; it only chmods directories it created, never writes the key into the repo's `extension/manifest.json`, and won't overwrite an unrelated file in `--link`.
 - uninstall.sh requires an install marker and deletes only files the installer created (`--purge` can no longer `rm -rf` an arbitrary directory). It stops hosts from that install.
@@ -24,13 +33,13 @@ Renamed **Ed Bridge** to **Grok Bot Extension** (repo `jm-avila/grok-bot-extensi
 - `open`/`goto` no longer wait 30 s for loads that already finished, ignore the previous page's events, report `timedOut`, and fail if the tab is closed.
 - One time budget per command, page-script timeouts, and the host cancels a command the extension is still running after a timeout.
 - Exponential reconnect backoff (3 s → 60 s) when the native host is missing.
-- `host.log` rotates at 1 MB.
+- The host log rotates at 1 MB.
 
 ### CLI
 
 - `open --id` prints only the tab id. `type --clear`. `eval -` and `type ... -` read stdin. `press` chords (`Control+a`, `Shift+Tab`) and correct key codes for punctuation.
 - `status` shows the browser, the protocol versions (and warns when the extension wasn't reloaded), and exits 3 when paused. `tabs` marks agent tabs with `A`.
-- `grok-bridge` alias; `GROK_BRIDGE_HOME` / `GROK_BRIDGE_JSON` / `GROK_BRIDGE_FORCE` are accepted alongside the `ED_*` names. `ED_JSON=0` no longer means JSON.
+- The JSON output switch is off for `0`, `false`, `no` and `off`.
 
 ### Project
 
@@ -39,4 +48,4 @@ Renamed **Ed Bridge** to **Grok Bot Extension** (repo `jm-avila/grok-bot-extensi
 
 ## 0.1.0
 
-First release as Ed Bridge.
+First release.

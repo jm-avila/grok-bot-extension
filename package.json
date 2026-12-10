@@ -1,8 +1,8 @@
 {
   "name": "grok-bot-extension",
-  "version": "0.2.0",
+  "version": "0.3.0",
   "private": true,
-  "description": "Let a local AI agent drive your everyday, signed-in Chrome (formerly Ed Bridge).",
+  "description": "Let a local AI agent drive your everyday, signed-in Chrome.",
   "license": "MIT",
   "type": "module",
   "repository": {

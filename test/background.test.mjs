@@ -30,7 +30,7 @@ function load({ session = {}, connectThrows = false, preAttached = [] } = {}) {
   const chrome = {
     runtime: {
       id: 'fakeextid', lastError: null,
-      getManifest: () => ({ version: '0.2.0' }),
+      getManifest: () => ({ version: '0.3.0' }),
       connectNative() { if (chrome._connectThrows) throw new Error('Specified native messaging host not found.'); const p = makePort(); ports.push(p); return p; },
       onStartup: event(), onInstalled: event(),
     },
@@ -121,7 +121,7 @@ test('says hello with version, protocol and browser info', async () => {
   await h.ready();
   const hello = h.posted.find((m) => m.type === 'hello');
   assert.equal(hello.protocol, 2);
-  assert.equal(hello.version, '0.2.0');
+  assert.equal(hello.version, '0.3.0');
   assert.equal(hello.browser, 'FakeChrome/1.0');
   assert.equal(hello.extensionId, 'fakeextid');
   assert.equal(h.badge.text, 'ON');

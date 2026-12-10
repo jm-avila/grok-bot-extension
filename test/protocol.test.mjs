@@ -66,10 +66,10 @@ test('validateRequest: allowlist, types and unknown args', () => {
   assert.match(validateRequest(null), /JSON object/);
 });
 
-test('resolveHome prefers GROK_BRIDGE_HOME, then ED_CHROME_HOME, then ~/.ed-chrome', () => {
-  assert.equal(resolveHome({ GROK_BRIDGE_HOME: '/a', ED_CHROME_HOME: '/b' }), '/a');
-  assert.equal(resolveHome({ ED_CHROME_HOME: '/b' }), '/b');
-  assert.match(resolveHome({}), /\.ed-chrome$/);
+test('resolveHome: GROK_CHROME_HOME, else ~/.grok-chrome', () => {
+  assert.equal(resolveHome({ GROK_CHROME_HOME: '/a' }), '/a');
+  assert.match(resolveHome({}), /\/\.grok-chrome$/);
+  assert.match(resolveHome({ GROK_CHROME_HOME: '' }), /\/\.grok-chrome$/);
 });
 
 test('secureDir tightens an existing 755 dir and refuses a symlink', (t) => {
@@ -99,11 +99,18 @@ test('rotateLog keeps one old log once it passes the size cap', (t) => {
 
 test('version and protocol agree across host, extension and package.json', async () => {
   const { ROOT } = await import('./helpers.mjs');
-  const { PROTOCOL, VERSION } = await import('../host/protocol.mjs');
+  const { PROTOCOL, VERSION, HOST_NAME } = await import('../host/protocol.mjs');
+  const setup = await import('../tools/setup.mjs');
   const read = (f) => fs.readFileSync(path.join(ROOT, f), 'utf8');
+  const esc = (s) => s.replace(/\./g, '\\.');
   assert.equal(JSON.parse(read('extension/manifest.json')).version, VERSION);
   assert.equal(JSON.parse(read('package.json')).version, VERSION);
-  assert.match(read('install.sh'), new RegExp('^VERSION=' + VERSION.replace(/\./g, '\\.') + '$', 'm'));
+  assert.match(read('install.sh'), new RegExp('^VERSION=' + esc(VERSION) + '$', 'm'));
+  assert.match(read('CHANGELOG.md'), new RegExp('^## ' + esc(VERSION) + '$', 'm'));
   assert.match(read('extension/background.js'), new RegExp('^const PROTOCOL = ' + PROTOCOL + ';$', 'm'));
+  // One native host name everywhere.
+  assert.equal(setup.HOST_NAME, HOST_NAME);
+  assert.match(read('extension/background.js'), new RegExp("^const HOST = '" + esc(HOST_NAME) + "';$", 'm'));
+  for (const f of ['install.sh', 'uninstall.sh']) assert.match(read(f), new RegExp('^HOST_NAME=' + esc(HOST_NAME) + '$', 'm'));
   assert.equal(JSON.parse(read('extension/manifest.json')).key, undefined);
 });

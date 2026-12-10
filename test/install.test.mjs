@@ -1,34 +1,11 @@
 // install.sh / uninstall.sh in throwaway dirs. HOME is a temp dir too, and every run passes --nm-dir,
-// so no real browser directory or ~/.ed-chrome is ever read or written.
+// so no real browser directory or install folder is ever read or written.
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import path from 'node:path';
 import { spawnSync, spawn } from 'node:child_process';
-import { ROOT, tmpDir, mode, waitFor, canConnect } from './helpers.mjs';
-
-function sh(script, args, env) {
-  const r = spawnSync('bash', [path.join(ROOT, script), ...args], {
-    encoding: 'utf8',
-    env: Object.assign({}, process.env, { ED_CHROME_HOME: '', GROK_BRIDGE_HOME: '', NODE: '' }, env),
-  });
-  return { code: r.status, out: r.stdout, err: r.stderr };
-}
-
-function sandbox(t) {
-  const d = tmpDir(t);
-  const home = path.join(d, 'home');
-  fs.mkdirSync(home);
-  const s = { d, home, prefix: path.join(home, '.ed-chrome'), nm: path.join(d, 'nm'), bin: path.join(d, 'bin'), env: { HOME: home } };
-  s.install = (...extra) => sh('install.sh', ['--prefix', s.prefix, '--nm-dir', s.nm, '--node', process.execPath, ...extra], s.env);
-  s.uninstall = (...extra) => sh('uninstall.sh', ['--prefix', s.prefix, '--nm-dir', s.nm, ...extra], s.env);
-  return s;
-}
-// A key.pem holding only the test fixture's PUBLIC key: setup.mjs derives the same ID from it.
-const FIXTURE = JSON.parse(fs.readFileSync(path.join(ROOT, 'test/fixtures/test-public-key.json'), 'utf8'));
-const PUBLIC_PEM = '-----BEGIN PUBLIC KEY-----\n' + FIXTURE.spki.match(/.{1,64}/g).join('\n') + '\n-----END PUBLIC KEY-----\n';
-const idOf = (out) => (out.match(/^EXTENSION_ID=([a-p]{32})$/m) || [])[1];
-const treeSnapshot = (dir) => fs.readdirSync(dir, { recursive: true }).sort();
+import { ROOT, mode, waitFor, canConnect, sh, sandbox, idOf, treeSnapshot } from './helpers.mjs';
 
 test('installs, is idempotent (same ID), and lays out the runtime safely', (t) => {
   const s = sandbox(t);
@@ -42,21 +19,22 @@ test('installs, is idempotent (same ID), and lays out the runtime safely', (t) =
 
   assert.equal(mode(s.prefix), 0o700);
   assert.equal(mode(path.join(s.prefix, 'key.pem')), 0o600);
-  assert.ok(fs.existsSync(path.join(s.prefix, '.ed-bridge-install')));
-  assert.match(fs.readFileSync(path.join(s.prefix, '.ed-bridge-install'), 'utf8'), new RegExp('link_dir=' + s.bin));
+  assert.ok(fs.existsSync(path.join(s.prefix, '.grok-chrome-install')));
+  assert.match(fs.readFileSync(path.join(s.prefix, '.grok-chrome-install'), 'utf8'), new RegExp('link_dir=' + s.bin));
   const ext = path.join(s.prefix, 'extension');
   assert.equal(mode(ext), 0o755);
   const m = JSON.parse(fs.readFileSync(path.join(ext, 'manifest.json'), 'utf8'));
   assert.ok(m.key);
   assert.equal(m.name, 'Grok Bot Extension');
   assert.equal(JSON.parse(fs.readFileSync(path.join(ROOT, 'extension/manifest.json'), 'utf8')).key, undefined, 'repo manifest untouched');
-  const hm = JSON.parse(fs.readFileSync(path.join(s.nm, 'com.ed.chrome_bridge.json'), 'utf8'));
+  const hm = JSON.parse(fs.readFileSync(path.join(s.nm, 'com.grok.chrome_bridge.json'), 'utf8'));
   assert.deepEqual(hm.allowed_origins, ['chrome-extension://' + id + '/']);
   assert.equal(hm.path, path.join(s.prefix, 'host/host.sh'));
-  for (const n of ['ed-chrome', 'grok-bridge']) assert.equal(fs.realpathSync(path.join(s.bin, n)), fs.realpathSync(path.join(s.prefix, 'bin/ed-chrome')));
+  assert.equal(fs.realpathSync(path.join(s.bin, 'grok-chrome')), fs.realpathSync(path.join(s.prefix, 'bin/grok-chrome')));
+  assert.deepEqual(fs.readdirSync(s.bin), ['grok-chrome'], 'a single command name');
 
   // The installed CLI works and reports "not connected" (exit 2) with no host running.
-  const st = spawnSync(path.join(s.bin, 'grok-bridge'), ['status'], { encoding: 'utf8' });
+  const st = spawnSync(path.join(s.bin, 'grok-chrome'), ['status'], { encoding: 'utf8' });
   assert.equal(st.status, 2, st.stderr);
 });
 
@@ -107,11 +85,11 @@ test('refuses the repo extension folder and a prefix inside the checkout (P0-5)'
 test('refuses to overwrite an unrelated file in the --link dir', (t) => {
   const s = sandbox(t);
   fs.mkdirSync(s.bin);
-  fs.writeFileSync(path.join(s.bin, 'ed-chrome'), '#!/bin/sh\necho mine\n');
+  fs.writeFileSync(path.join(s.bin, 'grok-chrome'), '#!/bin/sh\necho mine\n');
   const r = s.install('--link', s.bin);
   assert.notEqual(r.code, 0);
   assert.match(r.err, /not a link to this install/);
-  assert.equal(fs.readFileSync(path.join(s.bin, 'ed-chrome'), 'utf8'), '#!/bin/sh\necho mine\n');
+  assert.equal(fs.readFileSync(path.join(s.bin, 'grok-chrome'), 'utf8'), '#!/bin/sh\necho mine\n');
 });
 
 test('a custom --extension-dir: empty dir accepted, mode kept; uninstall removes only listed files', (t) => {
@@ -129,36 +107,22 @@ test('a custom --extension-dir: empty dir accepted, mode kept; uninstall removes
   assert.deepEqual(treeSnapshot(ext), ['notes.txt']);
 });
 
-test('upgrades an Ed Bridge 0.1 install in place', (t) => {
-  const s = sandbox(t);
-  fs.mkdirSync(path.join(s.prefix, 'host'), { recursive: true });
-  fs.mkdirSync(path.join(s.prefix, 'extension'));
-  fs.writeFileSync(path.join(s.prefix, 'host/host.sh'), '#!/bin/bash\n# Generated by Ed Bridge install.sh. Chrome starts native hosts with a minimal PATH, so node is absolute.\n');
-  fs.writeFileSync(path.join(s.prefix, 'cli.mjs'), '// old');
-  fs.writeFileSync(path.join(s.prefix, 'extension/manifest.json'), JSON.stringify({ name: 'Ed Bridge', version: '0.1.0', key: FIXTURE.spki }, null, 2));
-  fs.writeFileSync(path.join(s.prefix, 'extension/background.js'), '// old');
-  const r = s.install();
-  assert.equal(r.code, 0, r.err);
-  assert.equal(fs.existsSync(path.join(s.prefix, 'cli.mjs')), false, 'old layout file removed');
-  assert.ok(fs.existsSync(path.join(s.prefix, 'cli/cli.mjs')));
-});
-
 test('uninstall removes only its own host manifest and keeps the key; --purge removes the rest', (t) => {
   const s = sandbox(t);
   assert.equal(s.install('--link', s.bin).code, 0);
   const foreign = path.join(s.d, 'nm2');
   fs.mkdirSync(foreign);
-  fs.writeFileSync(path.join(foreign, 'com.ed.chrome_bridge.json'), JSON.stringify({ path: '/someone/else/host/host.sh' }));
+  fs.writeFileSync(path.join(foreign, 'com.grok.chrome_bridge.json'), JSON.stringify({ path: '/someone/else/host/host.sh' }));
   fs.writeFileSync(path.join(s.prefix, 'shots', 'a.png'), 'x');
 
   const u = sh('uninstall.sh', ['--prefix', s.prefix, '--nm-dir', s.nm, '--nm-dir', foreign], s.env);
   assert.equal(u.code, 0, u.err);
-  assert.equal(fs.existsSync(path.join(s.nm, 'com.ed.chrome_bridge.json')), false);
-  assert.ok(fs.existsSync(path.join(foreign, 'com.ed.chrome_bridge.json')), 'foreign manifest kept');
+  assert.equal(fs.existsSync(path.join(s.nm, 'com.grok.chrome_bridge.json')), false);
+  assert.ok(fs.existsSync(path.join(foreign, 'com.grok.chrome_bridge.json')), 'foreign manifest kept');
   assert.ok(fs.existsSync(path.join(s.prefix, 'key.pem')));
   assert.ok(fs.existsSync(path.join(s.prefix, 'shots', 'a.png')));
   assert.equal(fs.existsSync(path.join(s.prefix, 'extension')), false);
-  assert.equal(fs.existsSync(path.join(s.bin, 'ed-chrome')), false, 'link removed via the marker');
+  assert.equal(fs.existsSync(path.join(s.bin, 'grok-chrome')), false, 'link removed via the marker');
 
   const p = s.uninstall('--purge');
   assert.equal(p.code, 0, p.err);
@@ -172,7 +136,7 @@ test('uninstall --purge refuses $HOME, shallow paths and dirs without the marker
     const r = sh('uninstall.sh', ['--purge', '--prefix', bad, '--nm-dir', s.nm], s.env);
     assert.notEqual(r.code, 0, bad);
   }
-  const r = sh('uninstall.sh', ['--purge', '--nm-dir', s.nm], Object.assign({}, s.env, { ED_CHROME_HOME: s.home }));
+  const r = sh('uninstall.sh', ['--purge', '--nm-dir', s.nm], Object.assign({}, s.env, { GROK_CHROME_HOME: s.home }));
   assert.notEqual(r.code, 0);
   const other = path.join(s.d, 'project');
   fs.mkdirSync(path.join(other, 'bin'), { recursive: true });
@@ -197,36 +161,11 @@ test('uninstall stops a host started from this install', async (t) => {
   await exited;
 });
 
-
-test('an Ed Bridge 0.1 install survives uninstall (non-purge) and reinstall with the same key', (t) => {
+test("a clone's extension/ folder (no key) is not mistaken for an install", (t) => {
   const s = sandbox(t);
-  fs.mkdirSync(path.join(s.prefix, 'host'), { recursive: true });
-  fs.writeFileSync(path.join(s.prefix, 'host/host.sh'), '#!/bin/bash\n# Generated by Ed Bridge install.sh.\n');
-  fs.writeFileSync(path.join(s.prefix, 'key.pem'), PUBLIC_PEM, { mode: 0o600 });
-  const u = s.uninstall();
-  assert.equal(u.code, 0, u.err);
-  const r = s.install();
-  assert.equal(r.code, 0, r.err);
-  assert.equal(idOf(r.out), FIXTURE.id, 'same extension ID: key kept');
-});
-
-test('leftovers of an old 0.1 uninstall (key.pem + shots/) are recognised', (t) => {
-  const s = sandbox(t);
-  fs.mkdirSync(path.join(s.prefix, 'shots'), { recursive: true });
-  fs.writeFileSync(path.join(s.prefix, 'key.pem'), PUBLIC_PEM, { mode: 0o600 });
-  const r = s.install();
-  assert.equal(r.code, 0, r.err);
-  assert.equal(idOf(r.out), FIXTURE.id);
-  const p = s.uninstall('--purge');
-  assert.equal(p.code, 0, p.err);
-  assert.equal(fs.existsSync(s.prefix), false);
-});
-
-test("an old clone's extension/ folder (no key) is not mistaken for an install", (t) => {
-  const s = sandbox(t);
-  const clone = path.join(s.d, 'ed-bridge', 'extension');
+  const clone = path.join(s.d, 'other-clone', 'extension');
   fs.mkdirSync(clone, { recursive: true });
-  const m = JSON.stringify({ name: 'Ed Bridge', version: '0.1.0' }, null, 2);
+  const m = fs.readFileSync(path.join(ROOT, 'extension/manifest.json'), 'utf8');
   fs.writeFileSync(path.join(clone, 'manifest.json'), m);
   fs.writeFileSync(path.join(clone, 'background.js'), '// tracked');
   const r = s.install('--extension-dir', clone);
@@ -237,11 +176,10 @@ test("an old clone's extension/ folder (no key) is not mistaken for an install",
 test('a re-run never overwrites a user file in the link dir remembered by the marker', (t) => {
   const s = sandbox(t);
   assert.equal(s.install('--link', s.bin).code, 0);
-  fs.unlinkSync(path.join(s.bin, 'ed-chrome'));
-  fs.writeFileSync(path.join(s.bin, 'ed-chrome'), 'mine');
+  fs.unlinkSync(path.join(s.bin, 'grok-chrome'));
+  fs.writeFileSync(path.join(s.bin, 'grok-chrome'), 'mine');
   const r = s.install(); // no --link: link_dir comes from the marker
   assert.equal(r.code, 0, r.err);
-  assert.match(r.err, /left .*ed-chrome alone/);
-  assert.equal(fs.readFileSync(path.join(s.bin, 'ed-chrome'), 'utf8'), 'mine');
-  assert.ok(fs.lstatSync(path.join(s.bin, 'grok-bridge')).isSymbolicLink());
+  assert.match(r.err, /left .*grok-chrome alone/);
+  assert.equal(fs.readFileSync(path.join(s.bin, 'grok-chrome'), 'utf8'), 'mine');
 });

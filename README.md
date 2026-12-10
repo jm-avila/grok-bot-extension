@@ -4,16 +4,14 @@
 
 Let an AI agent drive **your everyday Chrome**, the profile where you're already signed in, from the command line.
 
-*Formerly **Ed Bridge**. The CLI is still `ed-chrome` (`grok-bridge` is an alias), and existing installs keep working: same folder, same key, same extension ID.*
-
 ## Quickstart
 
 ~~~bash
 git clone https://github.com/jm-avila/grok-bot-extension.git ~/grok-bot-extension
 ~/grok-bot-extension/install.sh --link ~/.local/bin   # prints EXTENSION_DIR and EXTENSION_ID
 # Chrome: chrome://extensions → Developer mode → Load unpacked → choose EXTENSION_DIR
-ed-chrome status
-ed-chrome open https://example.com
+grok-chrome status
+grok-chrome open https://example.com
 ~~~
 
 Requirements: macOS or Linux, Chrome 120+ (Brave, Edge, Chromium, Vivaldi, Chrome Beta/Dev/Canary also work), Node.js 18+. No build step, no npm dependencies, nothing listens on the network.
@@ -23,14 +21,14 @@ Requirements: macOS or Linux, Chrome 120+ (Brave, Edge, Chromium, Vivaldi, Chrom
 ~~~
  agent shell                                   your Chrome
 ┌──────────────┐  JSON line  ┌──────────────┐  stdio, 4-byte length + JSON  ┌─────────────────────┐
-│ ed-chrome    │ ──────────► │ native host  │ ────────────────────────────► │ extension (MV3 SW)  │
+│ grok-chrome  │ ──────────► │ native host  │ ────────────────────────────► │ extension (MV3 SW)  │
 │ (cli.mjs)    │ ◄────────── │ (host.mjs)   │ ◄──────────────────────────── │ chrome.debugger,    │
 └──────────────┘ Unix socket └──────────────┘  started by Chrome, only for  │ tabs, scripting     │──► tabs the
-   ~/.ed-chrome/bridge.sock (600, dir 700)     this extension's ID           └─────────────────────┘    agent opened
+   ~/.grok-chrome/bridge.sock (600, dir 700)   this extension's ID           └─────────────────────┘    agent opened
 ~~~
 
-1. When the extension starts, it calls `chrome.runtime.connectNative("com.ed.chrome_bridge")`. Chrome launches the native host. The host manifest allows only your extension ID.
-2. The host opens a Unix socket at `~/.ed-chrome/bridge.sock`: directory mode 700, socket mode 600. If another browser or profile already serves that socket, the host stands by instead of stealing it.
+1. When the extension starts, it calls `chrome.runtime.connectNative("com.grok.chrome_bridge")`. Chrome launches the native host. The host manifest allows only your extension ID.
+2. The host opens a Unix socket at `~/.grok-chrome/bridge.sock`: directory mode 700, socket mode 600. If another browser or profile already serves that socket, the host stands by instead of stealing it.
 3. The CLI sends one JSON line per command. The host checks it against an allowlist and forwards it to the extension.
 4. The extension runs the command. It attaches the debugger only while needed and detaches after 60 s idle.
 
@@ -39,12 +37,12 @@ Requirements: macOS or Linux, Chrome 120+ (Brave, Edge, Chromium, Vivaldi, Chrom
 Read this before you install it.
 
 - **Anything running as your user can use the socket.** Other users on the machine can't (mode 600 in a 700 directory), but any process running as you can: other agents, dev tools, a malicious `postinstall` script. Only install it on a machine you trust.
-- **The agent only touches tabs it opened.** `goto`, `close`, `activate`, `text`, `snapshot`, `click`, `type`, `press`, `eval` and `screenshot` work only on tabs created with `ed-chrome open`. The extension enforces this, so a local process can't bypass it through the host. To act on one of your own tabs, the agent must pass `--force` (or `ED_FORCE=1`), and it should do that only when you asked. `status`, `tabs` and `open` always work.
+- **The agent only touches tabs it opened.** `goto`, `close`, `activate`, `text`, `snapshot`, `click`, `type`, `press`, `eval` and `screenshot` work only on tabs created with `grok-chrome open`. The extension enforces this, so a local process can't bypass it through the host. To act on one of your own tabs, the agent must pass `--force` (or `GROK_CHROME_FORCE=1`), and it should do that only when you asked. `status`, `tabs` and `open` always work.
 - **You can pause it at any time.** Click **Cancel** on Chrome's yellow "Grok Bot Extension started debugging this browser" bar, or click the extension's toolbar button. Either one pauses the bridge: it detaches, and every command except `status` fails with "paused by the user" until you click the toolbar button again. The pause survives service-worker restarts.
 - **The badge shows the state:** `ON` (ready), `OFF` (paused by you), `!` (native host missing; hover for the error), `IDLE` (another browser or profile is serving the socket).
 - The extension has `debugger` and `<all_urls>` permissions, and `eval` runs arbitrary JavaScript in pages. That is the point, and it is also the risk.
 - `snapshot` blanks password, credit-card and one-time-code fields and never uses typed input values as element names.
-- Screenshots are written with mode 600. Each command is logged as one line (command, tab id, no page content) in `~/.ed-chrome/host.log`, rotated at 1 MB.
+- Screenshots are written with mode 600. Each command is logged as one line (command, tab id, no page content) in `~/.grok-chrome/host.log`, rotated at 1 MB.
 - `key.pem` only signs the extension, to keep its ID stable. Keep it private; `.gitignore` covers `*.pem`.
 - **To turn it off**, pause it from the toolbar, or toggle it off in `chrome://extensions` (the socket goes away). To remove it, see [Uninstall](#uninstall).
 
@@ -53,27 +51,27 @@ See [SECURITY.md](SECURITY.md) for the threat model and how to report a problem.
 ## Install
 
 ~~~bash
-./install.sh            # add --link ~/.local/bin to put ed-chrome and grok-bridge on your PATH
+./install.sh            # add --link ~/.local/bin to put grok-chrome on your PATH
 ~~~
 
 The installer is idempotent. It:
 
 - finds an absolute path to node. It handles Homebrew, nvm, mise, asdf and volta, because Chrome starts native hosts with a minimal PATH.
-- copies the runtime to `~/.ed-chrome` (change it with `--prefix DIR`, `GROK_BRIDGE_HOME` or `ED_CHROME_HOME`).
-- generates a per-user extension key, `~/.ed-chrome/key.pem` (mode 600), if none exists. It writes the public key into the *copied* extension's `manifest.json`, so the extension ID is stable and unique to you. The repo's `extension/` is never modified.
+- copies the runtime to `~/.grok-chrome` (change it with `--prefix DIR` or `GROK_CHROME_HOME`).
+- generates a per-user extension key, `~/.grok-chrome/key.pem` (mode 600), if none exists. It writes the public key into the *copied* extension's `manifest.json`, so the extension ID is stable and unique to you. The repo's `extension/` is never modified.
 - writes the native messaging host manifest for each installed browser. Its `allowed_origins` contains only your extension ID.
 - prints the folder to load and the expected extension ID.
 
-It refuses `/`, your home directory, shallow paths, the repo itself, and non-empty directories that aren't an install. It only changes permissions on directories it created, and it won't overwrite an unrelated `ed-chrome` file in the `--link` directory.
+It refuses `/`, your home directory, shallow paths, the repo itself, and non-empty directories that aren't an install. It only changes permissions on directories it created, and it won't overwrite an unrelated `grok-chrome` file in the `--link` directory.
 
-Options: `--prefix DIR`, `--extension-dir DIR` (new or empty), `--nm-dir DIR` (repeatable; writes the host manifest only there), `--link DIR`, `--node /abs/path/to/node`.
+Options: `--prefix DIR`, `--extension-dir DIR` (new or empty), `--nm-dir DIR` (repeatable; writes the host manifest only there), `--link DIR`, `--node /abs/path/to/node`, `--migrate-from DIR` (a previous install in a non-default folder).
 
 Then load the extension once:
 
 1. Open `chrome://extensions` and turn on **Developer mode**.
-2. Click **Load unpacked** and choose `~/.ed-chrome/extension`, or your `--extension-dir`.
-3. Check that the ID matches the one install.sh printed (also in `~/.ed-chrome/extension-id.txt`).
-4. Run `ed-chrome status`.
+2. Click **Load unpacked** and choose `~/.grok-chrome/extension`, or your `--extension-dir`.
+3. Check that the ID matches the one install.sh printed (also in `~/.grok-chrome/extension-id.txt`).
+4. Run `grok-chrome status`.
 
 ## Update
 
@@ -81,30 +79,30 @@ Then load the extension once:
 git -C ~/grok-bot-extension pull --ff-only && ~/grok-bot-extension/install.sh
 ~~~
 
-Then click the **reload** icon on the extension's card in `chrome://extensions`. That loads the new extension code and restarts the host. `ed-chrome status` warns when the extension and host protocols differ, which means the reload was missed. Until then the host refuses every command except `status` with "the loaded extension is outdated", because an old extension doesn't enforce the safety model.
+Then click the **reload** icon on the extension's card in `chrome://extensions`. That loads the new extension code and restarts the host. `grok-chrome status` warns when the extension and host protocols differ, which means the reload was missed. Until then the host refuses every command except `status` with "the loaded extension is outdated", because an old extension doesn't enforce the safety model.
 
-Upgrading from Ed Bridge: the same commands work. The installer recognises the old `~/.ed-chrome` and keeps your key, so Chrome keeps the same extension ID. If your clone is still called `ed-bridge`, run `git remote set-url origin https://github.com/jm-avila/grok-bot-extension.git` (GitHub also redirects the old URL).
+Upgrading: re-running `./install.sh` migrates a previous install automatically, keeps your key (same extension ID) and prints what to reload in Chrome.
 
 ## Commands
 
 ~~~
-ed-chrome status                          socket up? extension connected? paused? (exit 2: not connected, 3: paused)
-ed-chrome tabs                            id, window, flags (* active, A opened by the agent), title, url
-ed-chrome open [--id] <url>               new background tab; --id prints only its id
-ed-chrome goto <tabId> <url>              navigate and wait for load
-ed-chrome activate <tabId>                bring a tab to the front
-ed-chrome close <tabId>                   close a tab
-ed-chrome text <tabId>                    page innerText (max ~15k chars)
-ed-chrome snapshot <tabId>                interactive elements: [i] role "name" selector -> href
-ed-chrome click <tabId> <selector>        real mouse click via CDP (falls back to el.click())
-ed-chrome type [--clear] <tabId> <selector> <text|->   insert text; - reads stdin; --clear empties the field first
-ed-chrome press <tabId> <key>             Enter Tab Escape Backspace Delete Space Arrow* Home End PageUp PageDown,
-                                          one character, or a chord: Control+a, Shift+Tab, Meta+Enter
-ed-chrome eval <tabId> <js|->             Runtime.evaluate (awaits promises); - reads the script from stdin
-ed-chrome screenshot <tabId> [path.png]   PNG, works on background tabs (default dir ~/.ed-chrome/shots)
+grok-chrome status                          socket up? extension connected? paused? (exit 2: not connected, 3: paused)
+grok-chrome tabs                            id, window, flags (* active, A opened by the agent), title, url
+grok-chrome open [--id] <url>               new background tab; --id prints only its id
+grok-chrome goto <tabId> <url>              navigate and wait for load
+grok-chrome activate <tabId>                bring a tab to the front
+grok-chrome close <tabId>                   close a tab
+grok-chrome text <tabId>                    page innerText (max ~15k chars)
+grok-chrome snapshot <tabId>                interactive elements: [i] role "name" selector -> href
+grok-chrome click <tabId> <selector>        real mouse click via CDP (falls back to el.click())
+grok-chrome type [--clear] <tabId> <selector> <text|->   insert text; - reads stdin; --clear empties the field first
+grok-chrome press <tabId> <key>             Enter Tab Escape Backspace Delete Space Arrow* Home End PageUp PageDown,
+                                            one character, or a chord: Control+a, Shift+Tab, Meta+Enter
+grok-chrome eval <tabId> <js|->             Runtime.evaluate (awaits promises); - reads the script from stdin
+grok-chrome screenshot <tabId> [path.png]   PNG, works on background tabs (default dir ~/.grok-chrome/shots)
 ~~~
 
-Flags: `--force` (or `ED_FORCE=1`) acts on a tab the agent didn't open. `--` ends flag parsing. `ED_JSON=1` prints raw JSON. `open` and `goto` print a warning on stderr if the page is still loading after 30 s.
+Flags: `--force` (or `GROK_CHROME_FORCE=1`) acts on a tab the agent didn't open. `--` ends flag parsing. `GROK_CHROME_JSON=1` prints raw JSON. `open` and `goto` print a warning on stderr if the page is still loading after 30 s.
 
 ## Limits
 
@@ -126,12 +124,12 @@ Flags: `--force` (or `ED_FORCE=1`) acts on a tab the agent didn't open. `--` end
 | `tab N was not opened by the agent` | Use a tab from `open`, or pass `--force` if the user asked you to use their tab. |
 | `ECONNREFUSED: stale socket?` | The host died. Reload the extension; the new host replaces the socket. |
 | Extension card error **"Specified native messaging host not found"** | The host manifest is missing or in the wrong browser's dir. Re-run install.sh; for an unlisted browser pass `--nm-dir`. |
-| **"Access to the specified native messaging host is forbidden"** | The extension ID doesn't match. Compare chrome://extensions with `cat ~/.ed-chrome/extension-id.txt`, remove the card and load `EXTENSION_DIR` again. |
-| Host exits immediately | The node path in `~/.ed-chrome/host/host.sh` is gone (node upgrade, nvm/mise prune). Re-run install.sh (optionally `--node`), then reload the extension. |
+| **"Access to the specified native messaging host is forbidden"** | The extension ID doesn't match. Compare chrome://extensions with `cat ~/.grok-chrome/extension-id.txt`, remove the card and load `EXTENSION_DIR` again. |
+| Host exits immediately | The node path in `~/.grok-chrome/host/host.sh` is gone (node upgrade, nvm/mise prune). Re-run install.sh (optionally `--node`), then reload the extension. |
 | Badge `IDLE` | Another browser or profile serves the socket. Disable the extension there, or close that browser. |
 | `warning: extension protocol 1 != host protocol 2` or `the loaded extension is outdated` | The extension wasn't reloaded after an update, or Chrome loads an old copy from another folder. Re-run install.sh, then click its reload icon (or load `EXTENSION_DIR` again). |
 
-Logs: `~/.ed-chrome/host.log`, and the extension's service worker console (chrome://extensions → Grok Bot Extension → "service worker").
+Logs: `~/.grok-chrome/host.log`, and the extension's service worker console (chrome://extensions → Grok Bot Extension → "service worker").
 
 ## Uninstall
 
@@ -144,7 +142,7 @@ Then remove Grok Bot Extension in `chrome://extensions`. The uninstaller stops r
 
 ## For AI agents
 
-[AGENTS.md](AGENTS.md) has setup steps written for an agent. [skills/chrome-bridge/SKILL.md](skills/chrome-bridge/SKILL.md) is a reusable skill for using the bridge once it's installed.
+[AGENTS.md](AGENTS.md) has setup steps written for an agent. [skills/grok-chrome/SKILL.md](skills/grok-chrome/SKILL.md) is a reusable skill for using the bridge once it's installed.
 
 ## Development
 
@@ -153,7 +151,7 @@ npm test          # = node --test test/   (no dependencies)
 npm run check     # syntax, bash -n, manifest has no key
 ~~~
 
-Layout: `extension/` (MV3 extension; manifest has no `key`), `host/` (native host and shared protocol), `cli/` (`ed-chrome`), `tools/setup.mjs` (key, extension ID, host manifests), `install.sh`, `uninstall.sh`, `test/`. See [CONTRIBUTING.md](CONTRIBUTING.md) and [CHANGELOG.md](CHANGELOG.md).
+Layout: `extension/` (MV3 extension; manifest has no `key`), `host/` (native host and shared protocol), `cli/` (`grok-chrome`), `tools/setup.mjs` (key, extension ID, host manifests), `install.sh`, `uninstall.sh`, `test/`. See [CONTRIBUTING.md](CONTRIBUTING.md) and [CHANGELOG.md](CHANGELOG.md).
 
 ## License
 

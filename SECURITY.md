@@ -1,6 +1,6 @@
 # Security
 
-Grok Bot Extension (formerly Ed Bridge) gives a local program control of a signed-in browser. This page says what it protects against and what it doesn't.
+Grok Bot Extension gives a local program control of a signed-in browser. This page says what it protects against and what it doesn't.
 
 ## Threat model
 
@@ -25,4 +25,4 @@ Grok Bot Extension (formerly Ed Bridge) gives a local program control of a signe
 
 ## Reporting a vulnerability
 
-Please report it privately through [GitHub security advisories](https://github.com/jm-avila/grok-bot-extension/security/advisories/new) for this repository, not in a public issue. Include the version (`ed-chrome status`), OS, browser and steps to reproduce. You'll get an answer as soon as possible.
+Please report it privately through [GitHub security advisories](https://github.com/jm-avila/grok-bot-extension/security/advisories/new) for this repository, not in a public issue. Include the version (`grok-chrome status`), OS, browser and steps to reproduce. You'll get an answer as soon as possible.
