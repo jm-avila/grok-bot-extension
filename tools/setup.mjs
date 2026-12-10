@@ -1,4 +1,4 @@
-// Grok Bot Extension (formerly Ed Bridge) setup helper, run by install.sh with an absolute node path.
+// Grok Bot Extension setup helper, run by install.sh with an absolute node path.
 // - creates the extension signing key (<home>/key.pem, mode 600) if missing
 // - injects the public key into the copied extension manifest so the extension ID is stable
 // - computes the extension ID the same way Chrome does
@@ -8,8 +8,7 @@ import path from 'node:path';
 import crypto from 'node:crypto';
 import { fileURLToPath } from 'node:url';
 
-// Kept from Ed Bridge so existing installs and loaded extensions keep working.
-export const HOST_NAME = 'com.ed.chrome_bridge';
+export const HOST_NAME = 'com.grok.chrome_bridge';
 
 export function parseArgs(argv) {
   const o = { nmDirs: [] };
@@ -19,10 +18,18 @@ export function parseArgs(argv) {
     else if (k === '--ext-dir') { o.extDir = v; i++; }
     else if (k === '--host-path') { o.hostPath = v; i++; }
     else if (k === '--nm-dir') { o.nmDirs.push(v); i++; }
+    else if (k === '--expect-id') { o.expectId = v; i++; }
+    else if (k === '--print-id' || k === '--public-key') { o.query = k.slice(2); }
     else throw new Error('unknown arg ' + k);
   }
+  if (o.query) { if (!o.home) throw new Error('--home is required'); return o; }
   if (!o.home || !o.extDir || !o.hostPath) throw new Error('--home, --ext-dir and --host-path are required');
   return o;
+}
+
+// Public half of an existing <home>/key.pem (SPKI DER). Never creates a key.
+export function readPublicKey(home) {
+  return crypto.createPublicKey(fs.readFileSync(path.join(home, 'key.pem'))).export({ type: 'spki', format: 'der' });
 }
 
 // Chrome extension ID = first 32 hex chars of sha256(SPKI DER public key), mapped 0-f -> a-p.
@@ -63,7 +70,7 @@ export function withKey(manifest, der) {
 export function hostManifest(id, hostPath) {
   return {
     name: HOST_NAME,
-    description: 'Grok Bot Extension native host (formerly Ed Bridge)',
+    description: 'Grok Bot Extension native host',
     path: hostPath,
     type: 'stdio',
     allowed_origins: ['chrome-extension://' + id + '/'],
@@ -72,8 +79,15 @@ export function hostManifest(id, hostPath) {
 
 export function main(argv = process.argv.slice(2)) {
   const o = parseArgs(argv);
+  // Read-only queries used by install.sh before it changes anything.
+  if (o.query === 'print-id') { console.log(extensionId(readPublicKey(o.home))); return; }
+  if (o.query === 'public-key') { console.log(readPublicKey(o.home).toString('base64')); return; }
   const { der, created, pemPath } = loadOrCreateKey(o.home);
   const id = extensionId(der);
+  // An upgrade must keep the extension ID Chrome already knows: check before writing anything.
+  if (o.expectId && id !== o.expectId) {
+    throw new Error('extension ID would change (' + o.expectId + ' -> ' + id + '): ' + pemPath + ' does not match the previous install; nothing written');
+  }
 
   const mPath = path.join(o.extDir, 'manifest.json');
   const m = JSON.parse(fs.readFileSync(mPath, 'utf8'));

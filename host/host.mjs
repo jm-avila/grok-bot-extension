@@ -1,5 +1,5 @@
-// Grok Bot Extension (formerly Ed Bridge) native messaging host:
-// Chrome stdio (length-prefixed JSON) <-> Unix socket ($GROK_BRIDGE_HOME or $ED_CHROME_HOME, default ~/.ed-chrome).
+// Grok Bot Extension native messaging host:
+// Chrome stdio (length-prefixed JSON) <-> Unix socket ($GROK_CHROME_HOME, default ~/.grok-chrome).
 import net from 'node:net';
 import fs from 'node:fs';
 import path from 'node:path';
@@ -15,7 +15,7 @@ export function main() {
   const DIR = resolveHome(process.env);
   const SOCK = path.join(DIR, 'bridge.sock');
   const LOG = path.join(DIR, 'host.log');
-  const STANDBY_MS = Number(process.env.ED_CHROME_STANDBY_RETRY_MS) || 5000;
+  const STANDBY_MS = Number(process.env.GROK_CHROME_STANDBY_RETRY_MS) || 5000;
   const startedAt = new Date().toISOString();
   const origin = process.argv[2] || '?';
 

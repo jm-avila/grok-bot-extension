@@ -1,14 +1,14 @@
-// Grok Bot Extension (formerly Ed Bridge): shared protocol pieces for the native host and the CLI.
+// Grok Bot Extension: shared protocol pieces for the native host and the CLI.
 // No side effects on import, so tests can load it directly.
 import fs from 'node:fs';
 import path from 'node:path';
 import os from 'node:os';
 
-export const VERSION = '0.2.0';
-// Bumped when host <-> extension messages change. `ed-chrome status` warns on a mismatch
+export const VERSION = '0.3.0';
+// Bumped when host <-> extension messages change. `grok-chrome status` warns on a mismatch
 // (usually: the extension was not reloaded after an update).
 export const PROTOCOL = 2;
-export const HOST_NAME = 'com.ed.chrome_bridge';
+export const HOST_NAME = 'com.grok.chrome_bridge';
 
 // Chrome rejects (and disconnects) host -> extension messages over 1 MB.
 export const MAX_TO_EXTENSION = 1024 * 1024;
@@ -18,9 +18,16 @@ export const MAX_FROM_EXTENSION = 64 * 1024 * 1024;
 export const MAX_CLIENT_LINE = 2 * 1024 * 1024;
 export const LOG_MAX_BYTES = 1024 * 1024;
 
-// Home dir: GROK_BRIDGE_HOME, then the original ED_CHROME_HOME, then ~/.ed-chrome (kept for existing installs).
+// Legacy (pre-0.3) env names, read only when the current name is unset or empty.
+export const LEGACY_ENV = { GROK_CHROME_HOME: 'ED_CHROME_HOME', GROK_CHROME_JSON: 'ED_JSON', GROK_CHROME_FORCE: 'ED_FORCE' };
+export function getEnv(env, name) {
+  if (env[name]) return env[name];
+  return (LEGACY_ENV[name] && env[LEGACY_ENV[name]]) || undefined;
+}
+
+// Home dir: GROK_CHROME_HOME, else ~/.grok-chrome.
 export function resolveHome(env = process.env) {
-  return env.GROK_BRIDGE_HOME || env.ED_CHROME_HOME || path.join(os.homedir(), '.ed-chrome');
+  return getEnv(env, 'GROK_CHROME_HOME') || path.join(os.homedir(), '.grok-chrome');
 }
 
 // ---- Chrome native messaging framing: 4-byte little-endian length + UTF-8 JSON ----
