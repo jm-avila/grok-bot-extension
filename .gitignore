@@ -1,0 +1,8 @@
+*.pem
+*.der
+*.log
+shots/
+bridge.sock
+node_modules/
+extension-id.txt
+.DS_Store
