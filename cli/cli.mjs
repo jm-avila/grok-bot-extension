@@ -1,13 +1,13 @@
-// ed-chrome CLI (Grok Bot Extension, formerly Ed Bridge): talks to the native host over <home>/bridge.sock.
-// Home: $GROK_BRIDGE_HOME, else $ED_CHROME_HOME, else ~/.ed-chrome.
+// grok-chrome CLI (Grok Bot Extension): talks to the native host over <home>/bridge.sock.
+// Home: $GROK_CHROME_HOME, else ~/.grok-chrome.
 import net from 'node:net';
 import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { resolveHome, PROTOCOL } from '../host/protocol.mjs';
+import { resolveHome, getEnv, PROTOCOL } from '../host/protocol.mjs';
 
 export const USAGE = [
-  'usage: ed-chrome <command> [flags] [args]      (alias: grok-bridge)',
+  'usage: grok-chrome <command> [flags] [args]',
   '  status                           socket up? extension connected? paused?',
   '  tabs                             list tabs: id, window, flags (* active, A opened by the agent), title, url',
   '  open [--id] <url>                open url in a new background tab (--id: print only the tab id)',
@@ -21,15 +21,15 @@ export const USAGE = [
   '  press <tabId> <key>              Enter, Tab, Escape, Backspace, Arrow*, a char; modifiers: Control+a, Shift+Tab, Meta+Enter',
   '  eval <tabId> <js|->              Runtime.evaluate, awaits promises (- reads the script from stdin)',
   '  screenshot <tabId> [path]        save PNG (mode 600; works on background tabs)',
-  'flags: --force (or ED_FORCE=1) acts on a tab the agent did not open. Only with the user\'s permission.',
+  'flags: --force (or GROK_CHROME_FORCE=1) acts on a tab the agent did not open. Only with the user\'s permission.',
   '       --  ends flag parsing.',
-  'env:   ED_JSON=1 prints raw JSON results. GROK_BRIDGE_HOME / ED_CHROME_HOME set the install dir.',
+  'env:   GROK_CHROME_JSON=1 prints raw JSON results. GROK_CHROME_HOME sets the install dir.',
 ].join('\n');
 
 export class UsageError extends Error {}
 
 const FLAGS = new Set(['--force', '--id', '--clear']);
-// Any non-empty value except 0/false/no/off (Ed Bridge 0.1 treated every non-empty ED_JSON as on, even "0").
+// Any non-empty value except 0/false/no/off.
 const isOn = (v) => !!v && !/^(0|false|no|off)$/i.test(v);
 
 // argv: everything after the command name's process args. Returns { cmd, args, opts }.
@@ -45,7 +45,7 @@ export function parseArgs(argv, { env = {}, readStdin = () => fs.readFileSync(0,
   }
   const need = (n) => { if (a.length < n) throw new UsageError(USAGE); };
   const tab = (v) => {
-    if (!/^\d+$/.test(String(v))) throw new UsageError('tabId must be a non-negative integer (see: ed-chrome tabs), got ' + JSON.stringify(v));
+    if (!/^\d+$/.test(String(v))) throw new UsageError('tabId must be a non-negative integer (see: grok-chrome tabs), got ' + JSON.stringify(v));
     return Number(v);
   };
   const textArg = (rest) => (rest.length === 1 && rest[0] === '-') ? readStdin() : rest.join(' ');
@@ -72,7 +72,7 @@ export function parseArgs(argv, { env = {}, readStdin = () => fs.readFileSync(0,
     args.clear = true;
   }
   if (flags.has('--id') && cmd !== 'open') throw new UsageError('--id only applies to open');
-  const force = flags.has('--force') || isOn(env.ED_FORCE) || isOn(env.GROK_BRIDGE_FORCE);
+  const force = flags.has('--force') || isOn(getEnv(env, 'GROK_CHROME_FORCE'));
   if (force && 'tabId' in args) args.force = true;
   return { cmd, args, opts: { idOnly: flags.has('--id'), out: cmd === 'screenshot' ? a[1] : undefined } };
 }
@@ -108,7 +108,7 @@ export function request(sockPath, cmd, args, { timeoutMs = 120000, home = path.d
       try { msg = JSON.parse(buf.slice(0, i)); } catch (e) { finish(new Error('bad reply from the host: ' + buf.slice(0, 200))); return; }
       finish(null, msg);
     });
-    sock.on('close', () => finish(new Error('the host closed the connection without replying (extension reloaded or host restarted?). Run: ed-chrome status')));
+    sock.on('close', () => finish(new Error('the host closed the connection without replying (extension reloaded or host restarted?). Run: grok-chrome status')));
     sock.on('error', (e) => {
       if (e.code === 'ENOENT' || e.code === 'ECONNREFUSED') finish(new Error(notConnected(home, sockPath) + '\n(' + e.code + ': stale socket?)'));
       else finish(e);
@@ -133,7 +133,7 @@ export async function main(argv = process.argv.slice(2), env = process.env) {
 
   if (r && r.timedOut) process.stderr.write('warning: page still ' + (r.status || 'loading') + ' after the load timeout; continuing\n');
   if (cmd === 'open' && opts.idOnly) { console.log(r.id); return; }
-  if ((isOn(env.ED_JSON) || isOn(env.GROK_BRIDGE_JSON)) && cmd !== 'screenshot') { console.log(JSON.stringify(r, null, 2)); return; }
+  if (isOn(getEnv(env, 'GROK_CHROME_JSON')) && cmd !== 'screenshot') { console.log(JSON.stringify(r, null, 2)); return; }
 
   switch (cmd) {
     case 'status': {

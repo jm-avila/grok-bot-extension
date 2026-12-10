@@ -1,8 +1,8 @@
 {
   "manifest_version": 3,
   "name": "Grok Bot Extension",
-  "version": "0.2.0",
-  "description": "Lets a local AI agent drive this browser through a native messaging host on this computer (formerly Ed Bridge).",
+  "version": "0.3.0",
+  "description": "Lets a local AI agent drive this browser through a native messaging host on this computer.",
   "minimum_chrome_version": "120",
   "permissions": [
     "debugger",

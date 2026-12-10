@@ -1,12 +1,12 @@
-// Grok Bot Extension (formerly Ed Bridge) service worker:
+// Grok Bot Extension service worker:
 // native messaging <-> chrome.debugger (CDP) / tabs / scripting.
 //
 // Safety model (see README "Safety model"):
 // - Clicking "Cancel" on Chrome's debugging bar, or the toolbar button, PAUSES the bridge. Every command
 //   except status is refused until the user clicks the toolbar button again.
 // - Commands that read or act on a tab only work on tabs the agent opened with `open`, unless the
-//   request carries force: true (CLI --force / ED_FORCE=1).
-const HOST = 'com.ed.chrome_bridge';
+//   request carries force: true (CLI --force / GROK_CHROME_FORCE=1).
+const HOST = 'com.grok.chrome_bridge';
 const PROTOCOL = 2;
 const IDLE_DETACH_MS = 60000;
 const TEXT_LIMIT = 15000;
@@ -103,9 +103,9 @@ function connect() {
   updateBadge();
 }
 
-chrome.alarms.create('ed-keepalive', { periodInMinutes: 0.5 });
+chrome.alarms.create('grok-keepalive', { periodInMinutes: 0.5 });
 chrome.alarms.onAlarm.addListener((a) => {
-  if (a.name !== 'ed-keepalive') return;
+  if (a.name !== 'grok-keepalive') return;
   if (!port) { if (!reconnectTimer) connect(); }
   else { try { port.postMessage({ type: 'ping' }); } catch (e) { port = null; connect(); } }
 });
@@ -546,7 +546,7 @@ function checkAllowed(cmd, args) {
   if (OWNED_ONLY.has(cmd)) {
     const tabId = tid(args);
     if (!state.agentTabs.has(tabId) && args.force !== true) {
-      throw new Error('tab ' + tabId + ' was not opened by the agent. Use a tab from `open`, or pass --force (ED_FORCE=1) ' +
+      throw new Error('tab ' + tabId + ' was not opened by the agent. Use a tab from `open`, or pass --force (GROK_CHROME_FORCE=1) ' +
         'only if the user asked you to use this tab.');
     }
   }
