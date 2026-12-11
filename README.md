@@ -87,8 +87,8 @@ Upgrading: re-running `./install.sh` migrates a previous install automatically, 
 
 ## What you see while the agent works
 
-- **A "Grok Bot" tab group.** Every tab the agent opens lands in a cyan **Grok Bot** group in the tab strip, so you always know which tabs are the agent's.
-- **A lightning-bolt cursor.** Before each `click` or `type`, a white bolt cursor glides to the target, then you see a ripple where it clicks and a brief highlight around the element.
+- **A "Grok Bot" tab group.** Every tab the agent opens lands in a cyan **Grok Bot** group in the tab strip, so you always know which tabs are the agent's. Tabs you pin or move into a group of your own stay where you put them.
+- **A lightning-bolt cursor.** Before each `click` or `type`, a white bolt cursor glides to the target, then you see a ripple where it clicks and a brief highlight around the element. Tabs in the background skip the glide, so they lose no time.
 - **A frame and a badge.** A thin cyan glow around the page and a **⚡ Grok Bot · Clicking** badge in the top-right corner mark the tab being driven. They fade out after 45 s without commands, or right away when you pause.
 
 The overlay ignores the mouse, is hidden from screen readers and stays out of `text`, `snapshot` and `screenshot`. Set `GROK_CHROME_NO_OVERLAY=1` to turn it off.

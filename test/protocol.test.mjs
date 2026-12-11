@@ -65,6 +65,9 @@ test('validateRequest: allowlist, types and unknown args', () => {
   assert.match(validateRequest({ cmd: 'tabs', args: { evil: 1 } }), /unknown argument/);
   assert.equal(validateRequest({ cmd: 'click', args: { tabId: 3, selector: 'a', overlay: false } }), null);
   assert.match(validateRequest({ cmd: 'click', args: { tabId: 3, selector: 'a', overlay: 'no' } }), /true or false/);
+  // GROK_CHROME_NO_OVERLAY=1 adds overlay: false to every command, including the ones without a tab.
+  for (const cmd of ['status', 'tabs']) assert.equal(validateRequest({ cmd, args: { overlay: false } }), null, cmd);
+  assert.equal(validateRequest({ cmd: 'open', args: { url: 'https://x/', overlay: false } }), null);
   assert.match(validateRequest(null), /JSON object/);
 });
 

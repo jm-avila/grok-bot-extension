@@ -24,7 +24,10 @@ function load({ session = {}, connectThrows = false, preAttached = [], tabGroups
   const ports = [];
   const tabs = new Map();
   let nextTab = 100;
-  const dbg = { attached: new Set(preAttached), attachCalls: 0, detachCalls: 0, commands: [], gate: null };
+  const dbg = { attached: new Set(preAttached), attachCalls: 0, detachCalls: 0, commands: [], gate: null, failShot: false };
+  // Per-test hooks: page[name] overrides a page function's result (value, or function of its args);
+  // overlayGate holds every pageOverlay injection until it resolves.
+  const hooks = { page: {}, overlayGate: null };
   const badge = {};
   const timers = [];
   const scripts = []; // { name, args } of every chrome.scripting.executeScript call
@@ -61,7 +64,7 @@ function load({ session = {}, connectThrows = false, preAttached = [], tabGroups
         if (!dbg.attached.has(tabId)) throw new Error('Debugger is not attached to the tab with id: ' + tabId + '.');
         dbg.commands.push({ tabId, method, params });
         if (method === 'Runtime.evaluate') return { result: { type: 'number', value: 42 } };
-        if (method === 'Page.captureScreenshot') return { data: 'iVBORw0' };
+        if (method === 'Page.captureScreenshot') { if (dbg.failShot) throw new Error('Unable to capture screenshot'); return { data: 'iVBORw0' }; }
         return {};
       },
       async getTargets() { return [...dbg.attached].map((tabId) => ({ tabId, attached: true, type: 'page' })); },
@@ -90,9 +93,11 @@ function load({ session = {}, connectThrows = false, preAttached = [], tabGroups
       async executeScript({ func, args }) {
         scripts.push({ name: func.name, args: JSON.parse(JSON.stringify(args || [])) });
         if (func.name === 'pageOverlay') {
+          if (hooks.overlayGate) await hooks.overlayGate;
           if (overlayThrows) throw new Error('Cannot access contents of the page.');
           return [{ result: overlayResult[args[0].kind] }];
         }
+        if (func.name in hooks.page) { const v = hooks.page[func.name]; return [{ result: typeof v === 'function' ? v(...args) : v }]; }
         const r = { pageCenter: { x: 10, y: 20, ok: true, tag: 'button' }, pageText: { text: 'hi', title: 'T', url: 'u' }, pageFocus: true, pageClear: true, pageDomClick: true }[func.name];
         return [{ result: r }];
       },
@@ -108,6 +113,11 @@ function load({ session = {}, connectThrows = false, preAttached = [], tabGroups
       else if (!groups.has(id)) throw new Error('No group with id: ' + id);
       for (const t of tabIds) tabs.get(t).groupId = id;
       return id;
+    };
+    // Like Chrome: a group disappears with its last tab.
+    chrome.tabs.ungroup = async (tabIds) => {
+      for (const t of tabIds) tabs.get(t).groupId = -1;
+      for (const id of [...groups.keys()]) if (![...tabs.values()].some((t) => t.groupId === id)) groups.delete(id);
     };
   } else {
     delete chrome.tabGroups;
@@ -127,7 +137,7 @@ function load({ session = {}, connectThrows = false, preAttached = [], tabGroups
   vm.runInContext(SRC, ctx, { filename: 'background.js' });
   let n = 0;
   const h = {
-    chrome, ctx, posted, ports, tabs, dbg, badge, timers, scripts, groups,
+    chrome, ctx, posted, ports, tabs, dbg, badge, timers, scripts, groups, hooks,
     overlayOps: () => scripts.filter((s) => s.name === 'pageOverlay').map((s) => s.args[0]),
     port: () => ports[ports.length - 1],
     get: (expr) => vm.runInContext(expr, ctx),
@@ -534,4 +544,380 @@ test('snapshot skips the overlay; text reads body only', () => {
   const snap = h.get('pageSnapshot(100)');
   assert.deepEqual(JSON.parse(JSON.stringify(snap.elements.map((e) => e.name))), ['Pay', 'Home']);
   assert.equal(h.get('pageText(100)').text, 'page text');
+});
+
+// ---------- 0.4.0 review: tab group edge cases ----------
+
+test('a tab dragged to another window gets that window\'s own "Grok Bot" group', async () => {
+  const h = load({ tabGroups: true });
+  const tab = (await h.send('open', { url: 'https://example.com/' })).result.id;
+  const first = h.tabs.get(tab).groupId;
+  Object.assign(h.tabs.get(tab), { windowId: 2, groupId: -1 }); // Chrome ungroups a tab that changes window
+  assert.equal((await h.send('eval', { tabId: tab, js: '1' })).ok, true);
+  await sleep(20);
+  const g = h.groups.get(h.tabs.get(tab).groupId);
+  assert.notEqual(g.id, first, 'not pulled back into the first window\'s group');
+  assert.deepEqual([g.windowId, g.title, g.color], [2, 'Grok Bot', 'cyan']);
+});
+
+test('a pinned agent tab is not grouped (grouping would unpin it)', async () => {
+  const h = load({ tabGroups: true });
+  const tab = (await h.send('open', { url: 'https://example.com/' })).result.id;
+  Object.assign(h.tabs.get(tab), { pinned: true, groupId: -1 });
+  assert.equal((await h.send('eval', { tabId: tab, js: '1' })).ok, true);
+  await sleep(20);
+  assert.equal(h.tabs.get(tab).groupId, -1);
+});
+
+test('a grouping call that never answers neither hangs open nor blocks the next tab', async () => {
+  const h = load({ tabGroups: true });
+  const group = h.chrome.tabs.group;
+  h.chrome.tabs.group = () => new Promise(() => {});
+  const p = h.send('open', { url: 'https://example.com/' });
+  await sleep(20);
+  const guard = h.timers.filter((t) => t.ms === 2500 && !t.cleared);
+  assert.equal(guard.length, 1, 'grouping is time-boxed');
+  guard[0].fn();
+  const r = await p;
+  assert.equal(r.ok, true, r.error);
+  h.chrome.tabs.group = group;
+  const r2 = await h.send('open', { url: 'https://example.org/' });
+  assert.equal(r2.ok, true, r2.error);
+  assert.equal(h.groups.get(h.tabs.get(r2.result.id).groupId).title, 'Grok Bot');
+});
+
+test('if the new group cannot be titled, no untitled group is left behind', async () => {
+  const h = load({ tabGroups: true });
+  const update = h.chrome.tabGroups.update;
+  h.chrome.tabGroups.update = async () => { throw new Error('Tabs cannot be edited right now (user may be dragging a tab).'); };
+  const a = await h.send('open', { url: 'https://example.com/' });
+  assert.equal(a.ok, true, a.error);
+  assert.equal(h.tabs.get(a.result.id).groupId, -1);
+  assert.equal(h.groups.size, 0);
+  h.chrome.tabGroups.update = update;
+  assert.equal((await h.send('eval', { tabId: a.result.id, js: '1' })).ok, true); // the next command tries again
+  await sleep(20);
+  assert.deepEqual([...h.groups.values()].map((g) => g.title), ['Grok Bot']);
+  assert.notEqual(h.tabs.get(a.result.id).groupId, -1);
+});
+
+// ---------- 0.4.0 review: overlay driver ----------
+
+test('click measures the target again after the glide and clicks where it is now', async () => {
+  const h = load({ overlayResult: { point: 300 } });
+  const tab = (await h.send('open', { url: 'https://example.com/' })).result.id;
+  const spots = [{ x: 10, y: 20, ok: true, tag: 'button' }, { x: 10, y: 180, ok: true, tag: 'button' }]; // a banner pushed it down
+  let n = 0;
+  h.hooks.page.pageCenter = () => spots[Math.min(n++, 1)];
+  const r = await h.send('click', { tabId: tab, selector: 'button' });
+  assert.equal(r.ok, true, r.error);
+  assert.deepEqual([r.result.x, r.result.y], [10, 180]);
+  const press = h.dbg.commands.find((c) => c.params && c.params.type === 'mousePressed');
+  assert.deepEqual([press.params.x, press.params.y], [10, 180]);
+  const ops = h.overlayOps();
+  assert.deepEqual([ops.at(-2).kind, ops.at(-2).y, ops.at(-1).kind, ops.at(-1).y], ['point', 20, 'click', 180]);
+
+  // No glide (reduced motion, background tab, overlay off): nothing to wait for, so one measurement is enough.
+  const h2 = load();
+  const tab2 = (await h2.send('open', { url: 'https://example.com/' })).result.id;
+  await h2.send('click', { tabId: tab2, selector: 'button' });
+  assert.equal(h2.scripts.filter((s) => s.name === 'pageCenter').length, 1);
+});
+
+test('a target that vanishes during the glide is still clicked where it was measured', async () => {
+  const h = load({ overlayResult: { point: 300 } });
+  const tab = (await h.send('open', { url: 'https://example.com/' })).result.id;
+  let n = 0;
+  h.hooks.page.pageCenter = () => (n++ ? null : { x: 10, y: 20, ok: true, tag: 'button' });
+  const r = await h.send('click', { tabId: tab, selector: 'button' });
+  assert.equal(r.ok, true, r.error);
+  assert.deepEqual([r.result.method, r.result.x, r.result.y], ['cdp', 10, 20]);
+});
+
+test('screenshot always reveals the overlay again, even when the capture fails', async () => {
+  const h = load();
+  const tab = (await h.send('open', { url: 'https://example.com/' })).result.id;
+  h.dbg.failShot = true;
+  const before = h.scripts.length;
+  const r = await h.send('screenshot', { tabId: tab });
+  assert.equal(r.ok, false);
+  assert.match(r.error, /Unable to capture/);
+  assert.deepEqual(h.scripts.slice(before).map((s) => s.args[0].kind), ['conceal', 'reveal']);
+});
+
+test('screenshot conceals an overlay drawn earlier: with overlay: false, and after a service-worker restart', async () => {
+  const h = load();
+  const tab = (await h.send('open', { url: 'https://example.com/' })).result.id; // draws the overlay
+  const before = h.scripts.length;
+  assert.equal((await h.send('screenshot', { tabId: tab, overlay: false })).ok, true);
+  assert.deepEqual(h.scripts.slice(before).map((s) => s.args[0].kind), ['conceal', 'reveal']);
+
+  const h2 = load({ session: { paused: false, agentTabs: [100] } }); // restarted: no memory of having drawn one
+  assert.equal(h2.addUserTab('https://example.com/'), 100);
+  assert.equal((await h2.send('screenshot', { tabId: 100 })).ok, true);
+  assert.deepEqual(h2.overlayOps().map((o) => o.kind), ['conceal', 'reveal']);
+});
+
+test('a page that refuses scripts can still be screenshotted', async () => {
+  const h = load({ overlayThrows: true });
+  const tab = (await h.send('open', { url: 'https://example.com/' })).result.id;
+  const r = await h.send('screenshot', { tabId: tab });
+  assert.equal(r.ok, true, r.error);
+  assert.equal(r.result.data, 'iVBORw0');
+});
+
+test('pausing while the overlay is being drawn still takes it down', async () => {
+  const h = load();
+  let release;
+  h.hooks.overlayGate = new Promise((r) => { release = r; });
+  const p = h.send('open', { url: 'https://example.com/' });
+  await sleep(20); // open is now waiting for its "Ready" badge
+  assert.deepEqual(h.overlayOps().map((o) => o.kind), ['show']);
+  await Promise.all(h.chrome.action.onClicked.fire()); // the user pauses: nothing is known to be drawn yet
+  release();
+  assert.equal((await p).ok, true);
+  await sleep(5);
+  assert.equal(h.overlayOps().pop().kind, 'remove');
+  assert.equal(h.timers.filter((t) => t.ms === 45000 && !t.cleared).length, 0, 'no idle timer for a removed overlay');
+});
+
+// ---------- 0.4.0 review: the overlay page script itself, run against a small fake DOM ----------
+
+// Installs a fake page into the vm context. Enough DOM for pageOverlay: elements, a shadow root, style, classList,
+// animate() (recorded, finished by hand), getComputedStyle and DOMMatrixReadOnly for the mid-flight position.
+function fakePage(h, { reduce = false, hidden = false } = {}) {
+  const animations = [];
+  class Node {
+    constructor(tag) {
+      this.tagName = tag; this.children = []; this.parent = null; this.attrs = {}; this.className = ''; this.textContent = ''; this.id = '';
+      const props = {};
+      this.style = { props, setProperty(k, v, prio) { props[k] = v + (prio ? ' !' + prio : ''); } };
+      const names = () => new Set(this.className.split(' ').filter(Boolean));
+      this.classList = {
+        add: (c) => { this.className = [...names().add(c)].join(' '); },
+        remove: (c) => { const s = names(); s.delete(c); this.className = [...s].join(' '); },
+        contains: (c) => names().has(c),
+      };
+    }
+    appendChild(n) { n.remove(); n.parent = this; this.children.push(n); return n; }
+    remove() { if (this.parent) { const i = this.parent.children.indexOf(this); if (i >= 0) this.parent.children.splice(i, 1); this.parent = null; } }
+    setAttribute(k, v) { this.attrs[k] = String(v); }
+    get isConnected() { let n = this; while (n.parent) n = n.parent; return n === html; }
+    get offsetWidth() { return 0; }
+    attachShadow(o) { const r = new Node('#shadow-root'); r.mode = o.mode; r.parent = this; this.shadow = r; return r; }
+    animate(frames, opts) {
+      let done;
+      const a = { target: this, frames, opts, playState: 'running', cancelled: false, finished: new Promise((r) => { done = r; }) };
+      a.cancel = () => { a.cancelled = true; a.playState = 'idle'; };
+      a.finish = () => { a.playState = 'finished'; done(); };
+      animations.push(a);
+      return a;
+    }
+    getBoundingClientRect() { return this.rect; }
+    scrollIntoView(o) { this.scrolledWith = o; }
+    all() { return [this].concat(...this.children.map((c) => c.all()), this.shadow ? this.shadow.all() : []); }
+  }
+  const html = new Node('html');
+  const targets = {};
+  const page = {
+    html, animations, targets, Node,
+    hosts: () => html.children.filter((c) => c.attrs['data-grok-chrome-overlay'] === '1'),
+    part: (cls) => html.all().find((n) => n.classList.contains(cls)),
+    parts: (cls) => html.all().filter((n) => n.classList.contains(cls)),
+    cursorAnims: () => animations.filter((a) => a.target.classList.contains('cursor')),
+    op: (o) => h.get('pageOverlay')(o),
+  };
+  Object.assign(h.ctx, {
+    document: {
+      documentElement: html, visibilityState: hidden ? 'hidden' : 'visible',
+      getElementById: (id) => html.children.find((c) => c.id === id) || null,
+      createElement: (t) => new Node(t), createElementNS: (ns, t) => new Node(t),
+      querySelector: (s) => { if (s.includes('[')) throw new SyntaxError('not a valid selector'); return targets[s] || null; },
+    },
+    matchMedia: () => ({ matches: reduce }), innerWidth: 1200, innerHeight: 800,
+    getComputedStyle: (el) => ({ transform: el.computedTransform || 'none' }),
+    DOMMatrixReadOnly: class { constructor(s) { const m = /matrix\(([^)]+)\)/.exec(s); const v = m ? m[1].split(',').map(Number) : [1, 0, 0, 1, 0, 0]; this.m41 = v[4]; this.m42 = v[5]; } },
+    CSSStyleSheet: class { replaceSync(css) { this.css = css; } },
+  });
+  h.ctx.window = h.ctx;
+  return page;
+}
+const at = (x, y) => 'translate3d(' + (x - 2.5) + 'px,' + (y - 2.5) + 'px,0)';
+
+test('overlay page: one inert host on <html>, reused; a stale host from an earlier extension context is replaced', () => {
+  const h = load();
+  const page = fakePage(h);
+  assert.equal(page.op({ kind: 'show', label: 'Ready' }), 0);
+  assert.equal(page.op({ kind: 'show', label: 'Reading page' }), 0);
+  assert.equal(page.hosts().length, 1);
+  const host = page.hosts()[0];
+  assert.equal(host.parent, page.html, 'outside <body>, so body.innerText never sees it');
+  assert.deepEqual([host.attrs['aria-hidden'], host.attrs.inert, host.shadow.mode], ['true', '', 'closed']);
+  assert.deepEqual([host.style.props.all, host.style.props['pointer-events']], ['initial !important', 'none !important']);
+  assert.equal(page.part('act').textContent, 'Reading page');
+  assert.ok(page.part('wrap').classList.contains('on'));
+  const sheet = host.shadow.adoptedStyleSheets[0].css;
+  assert.match(sheet, /prefers-reduced-motion:reduce\)\{[^}]*animation:none/, 'looping animations stop under reduced motion');
+
+  // The extension was reloaded: the old host is still in the page, but its state lived in the old isolated world.
+  const h2 = load();
+  const page2 = fakePage(h2);
+  const stale = new page2.Node('div');
+  stale.id = '__grok_chrome_overlay__';
+  page2.html.appendChild(stale);
+  page2.op({ kind: 'show', label: 'Ready' });
+  assert.equal(stale.parent, null, 'stale host removed');
+  assert.equal(page2.hosts().length, 1);
+  assert.equal(page2.html.children.length, 1);
+});
+
+test('overlay page: remove, conceal and reveal never build an overlay, and clear a stale one', () => {
+  const h = load();
+  const page = fakePage(h);
+  for (const kind of ['remove', 'conceal', 'reveal']) assert.equal(page.op({ kind }), 0);
+  assert.equal(page.html.children.length, 0);
+  const stale = new page.Node('div');
+  stale.id = '__grok_chrome_overlay__';
+  page.html.appendChild(stale);
+  page.op({ kind: 'conceal' });
+  assert.equal(page.html.children.length, 0);
+
+  // A document with no root element is left alone.
+  h.ctx.document.documentElement = null;
+  h.ctx.document.getElementById = () => null;
+  assert.equal(page.op({ kind: 'show', label: 'Ready' }), 0);
+  assert.equal(page.animations.length, 0);
+});
+
+test('overlay page: the bolt\'s tip is the hot spot and rests exactly on the target', () => {
+  const h = load();
+  const page = fakePage(h);
+  page.op({ kind: 'point', x: 300, y: 200, label: 'Clicking' });
+  const cursor = page.part('cursor');
+  assert.equal(cursor.style.transform, at(300, 200));
+  const svg = cursor.children[0], d = svg.children[0].attrs.d;
+  const scale = Number(svg.attrs.width) / Number(svg.attrs.viewBox.split(' ')[2]);
+  const nums = d.match(/\d+(\.\d+)?/g).map(Number);
+  assert.ok(d.startsWith('M2.2 2.2 '), 'the path starts at the tip');
+  assert.equal(Math.min(...nums), 2.2, 'no vertex is further up or left than the tip');
+  assert.ok(Math.abs(2.2 * scale - 2.5) < 0.1, 'tip at ' + 2.2 * scale + ' px, hot spot at 2.5 px');
+  assert.match(h.get('pageOverlay').toString(), /transform-origin:2\.5px 2\.5px/, 'the press animation scales around the tip');
+});
+
+test('overlay page: glide time grows with distance, eases in and out, and ends on the target', () => {
+  const h = load();
+  const page = fakePage(h);
+  const far = page.op({ kind: 'point', x: 100, y: 100 }); // first glide: in from the bottom-right corner
+  assert.equal(far, 560);
+  const [a] = page.cursorAnims();
+  assert.equal(a.frames[0].transform, at(1128, 736));
+  assert.equal(a.frames.at(-1).transform, at(100, 100));
+  assert.deepEqual([a.opts.duration, a.opts.easing, a.opts.fill], [560, 'cubic-bezier(0.4, 0, 0.2, 1)', undefined]);
+  const mid = /translate3d\(([-\d.]+)px,([-\d.]+)px/.exec(a.frames[6].transform).slice(1).map(Number);
+  const off = Math.hypot(mid[0] + 2.5 - 614, mid[1] + 2.5 - 418); // distance from the straight line's midpoint
+  assert.ok(off > 5 && off <= 28, 'slightly bowed path, off by ' + off);
+  a.finish();
+  assert.equal(page.op({ kind: 'point', x: 400, y: 100 }), Math.round(220 + 300 * 0.32));
+  page.cursorAnims()[1].finish();
+  assert.equal(page.op({ kind: 'point', x: 410, y: 100 }), 260, 'short hops keep a minimum duration');
+  page.cursorAnims()[2].finish();
+  assert.equal(page.op({ kind: 'point', x: 410, y: 100 }), 0, 'already there: nothing to wait for');
+  assert.equal(page.cursorAnims().length, 3);
+});
+
+test('overlay page: a glide interrupted mid-flight continues from where the cursor is', () => {
+  const h = load();
+  const page = fakePage(h);
+  page.op({ kind: 'point', x: 100, y: 100 });
+  const [first] = page.cursorAnims();
+  page.part('cursor').computedTransform = 'matrix(1, 0, 0, 1, 597.5, 397.5)'; // halfway there
+  page.op({ kind: 'point', x: 900, y: 300 });
+  const second = page.cursorAnims()[1];
+  assert.equal(first.cancelled, true, 'the old glide no longer fights the new one');
+  assert.equal(second.frames[0].transform, at(600, 400), 'no jump back to the old target');
+  assert.equal(second.frames.at(-1).transform, at(900, 300));
+  assert.equal(second.opts.duration, Math.round(220 + Math.hypot(300, 100) * 0.32));
+
+  // A click somewhere else while it is still moving snaps the cursor onto the click point.
+  page.op({ kind: 'click', x: 50, y: 60 });
+  assert.equal(second.cancelled, true);
+  assert.equal(page.part('cursor').style.transform, at(50, 60));
+  assert.equal(page.parts('ring').length, 2);
+});
+
+test('overlay page: reduced motion and background tabs get no glide and no wait', () => {
+  const h = load();
+  const page = fakePage(h, { reduce: true });
+  assert.equal(page.op({ kind: 'point', x: 300, y: 200 }), 0);
+  assert.equal(page.part('cursor').style.transform, at(300, 200));
+  assert.ok(page.part('cursor').classList.contains('shown'));
+  assert.equal(page.cursorAnims().length, 0);
+  page.op({ kind: 'click', x: 300, y: 200, rect: { left: 250, top: 180, width: 100, height: 40 } });
+  assert.deepEqual([page.parts('ring').length, page.parts('core').length, page.parts('hl').length], [0, 1, 1], 'a plain fade instead of the ripple');
+
+  const h2 = load();
+  const page2 = fakePage(h2, { hidden: true });
+  assert.equal(page2.op({ kind: 'point', x: 300, y: 200 }), 0);
+  page2.op({ kind: 'click', x: 300, y: 200, rect: { left: 250, top: 180, width: 100, height: 40 } });
+  assert.equal(page2.animations.length, 0, 'nothing is animated where nothing is rendered');
+  assert.equal(page2.part('cursor').style.transform, at(300, 200), 'but the cursor is in place when the user switches to the tab');
+  page2.op({ kind: 'remove' });
+  assert.equal(page2.html.children.length, 0, 'removed at once: a fade would never finish there');
+});
+
+test('overlay page: type points inside the field, scrolling exactly as the focus step will', () => {
+  const h = load();
+  const page = fakePage(h);
+  const field = new page.Node('input');
+  field.rect = { left: 200, top: 300, width: 400, height: 40, right: 600, bottom: 340 };
+  page.targets['#q'] = field;
+  page.op({ kind: 'point', selector: '#q', action: 'type', label: 'Typing' });
+  assert.deepEqual(Object.entries(field.scrolledWith), [['block', 'center'], ['behavior', 'instant']]);
+  assert.equal(page.part('cursor').style.transform, at(218, 320));
+  page.op({ kind: 'type', selector: '#q', label: 'Typing' });
+  const hl = page.part('hl');
+  assert.deepEqual([hl.style.left, hl.style.top, hl.style.width, hl.style.height], ['196px', '296px', '408px', '48px']);
+  assert.equal(page.op({ kind: 'point', selector: 'no such thing', action: 'type' }), 0);
+  assert.equal(page.op({ kind: 'point', selector: 'a[', action: 'type' }), 0, 'an invalid selector is not the overlay\'s problem');
+});
+
+test('overlay page: two screenshots in flight keep it hidden until both are done', () => {
+  const h = load();
+  const page = fakePage(h);
+  page.op({ kind: 'show', label: 'Ready' });
+  const hidden = () => page.part('wrap').classList.contains('hidden');
+  page.op({ kind: 'conceal' });
+  page.op({ kind: 'conceal' });
+  page.op({ kind: 'reveal' });
+  assert.equal(hidden(), true);
+  page.op({ kind: 'reveal' });
+  assert.equal(hidden(), false);
+  page.op({ kind: 'reveal' }); // one too many is harmless
+  page.op({ kind: 'conceal' });
+  assert.equal(hidden(), true);
+});
+
+test('overlay page: fades out on remove, and removes itself if the extension never comes back', async () => {
+  const h = load();
+  const page = fakePage(h);
+  page.op({ kind: 'show', label: 'Ready' });
+  const first = page.hosts()[0];
+  page.op({ kind: 'remove' });
+  assert.equal(first.id, '__grok_chrome_overlay__-closing');
+  const fade = page.animations.at(-1);
+  assert.deepEqual([fade.frames[0].opacity, fade.frames[1].opacity, fade.opts.fill], [1, 0, 'forwards']);
+  page.op({ kind: 'show', label: 'Ready' }); // a new command during the fade gets a fresh overlay
+  assert.equal(page.hosts().length, 2);
+  fade.finish();
+  await sleep(0);
+  assert.deepEqual(page.hosts().map((x) => x.id), ['__grok_chrome_overlay__']);
+
+  const live = () => h.timers.filter((t) => t.ms === 60000 && !t.cleared);
+  assert.equal(live().length, 1, 'one self-removal timer, however many commands ran');
+  page.op({ kind: 'show', label: 'Reading page' });
+  assert.equal(live().length, 1, 'each command restarts it');
+  live()[0].fn(); // the service worker was stopped, or the extension reloaded: nobody sent "remove"
+  page.animations.at(-1).finish();
+  await sleep(0);
+  assert.equal(page.html.children.length, 0);
 });

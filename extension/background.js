@@ -23,6 +23,8 @@ const GROUP_COLOR = 'cyan';
 // The on-page overlay fades out after this long without a command (and when paused).
 const OVERLAY_IDLE_MS = 45000;
 const OVERLAY_MAX_GLIDE_MS = 800;
+const OVERLAY_STEP_MS = 3000; // one overlay injection never holds a command longer than this
+const GROUP_TIMEOUT_MS = 2500; // a grouping call that never answers must not hold `open` or the window's queue
 // Status shown in the overlay badge while a command runs.
 const OVERLAY_LABELS = { activate: 'Focused', text: 'Reading page', snapshot: 'Scanning page', eval: 'Running script', press: 'Pressing keys' };
 // Commands limited to agent-opened tabs unless forced. tabs, status (ping) and open always work.
@@ -276,14 +278,15 @@ const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 // ---------- "Grok Bot" tab group ----------
 // Puts an agent tab into this window's "Grok Bot" group (found by title, so it survives service-worker restarts),
 // creating the group if needed. Never throws: browsers without tab groups just skip it. A tab the user moved into
-// another group stays there. One grouping at a time per window, so concurrent opens can't create two groups.
+// another group, or pinned, stays as it is. One grouping at a time per window, so concurrent opens can't create two
+// groups; each one is time-boxed, so a Chrome call that never answers can't block the commands queued behind it.
 const groupLocks = new Map(); // windowId -> Promise
 async function groupTab(tabId) {
   if (typeof chrome.tabGroups === 'undefined' || !chrome.tabGroups || typeof chrome.tabs.group !== 'function') return null;
   try {
     const { windowId } = await chrome.tabs.get(tabId);
     const prev = groupLocks.get(windowId) || Promise.resolve();
-    const p = prev.catch(() => {}).then(() => joinGroup(tabId));
+    const p = prev.catch(() => {}).then(() => withTimeout(joinGroup(tabId), GROUP_TIMEOUT_MS, 'tab grouping'));
     groupLocks.set(windowId, p);
     try { return await p; } finally { if (groupLocks.get(windowId) === p) groupLocks.delete(windowId); }
   } catch (e) {
@@ -295,6 +298,7 @@ async function joinGroup(tabId) {
   const tab = await chrome.tabs.get(tabId);
   const none = chrome.tabGroups.TAB_GROUP_ID_NONE != null ? chrome.tabGroups.TAB_GROUP_ID_NONE : -1;
   if (tab.groupId != null && tab.groupId !== none) return tab.groupId;
+  if (tab.pinned) return null; // grouping a pinned tab would unpin it
   const groups = await chrome.tabGroups.query({ windowId: tab.windowId, title: GROUP_TITLE });
   const mine = groups.find((x) => x.title === GROUP_TITLE);
   if (mine) {
@@ -302,7 +306,13 @@ async function joinGroup(tabId) {
     return mine.id;
   }
   const groupId = await chrome.tabs.group({ tabIds: [tabId], createProperties: { windowId: tab.windowId } });
-  await chrome.tabGroups.update(groupId, { title: GROUP_TITLE, color: GROUP_COLOR, collapsed: false });
+  try {
+    await chrome.tabGroups.update(groupId, { title: GROUP_TITLE, color: GROUP_COLOR, collapsed: false });
+  } catch (e) {
+    // Don't leave an untitled group behind: the next tab couldn't find it and would make another one.
+    try { await chrome.tabs.ungroup([tabId]); } catch (e2) {}
+    throw e;
+  }
   return groupId;
 }
 
@@ -313,8 +323,9 @@ const overlayTimers = new Map(); // tabId -> fade-out timer
 async function overlay(ctx, tabId, op) {
   if (!ctx || ctx.overlay === false || state.paused) return 0;
   try {
-    const ms = remaining(ctx, 3000);
+    const ms = remaining(ctx, OVERLAY_STEP_MS);
     const res = await withTimeout(chrome.scripting.executeScript({ target: { tabId }, func: pageOverlay, args: [op] }), ms, 'overlay');
+    if (state.paused) { removeOverlay(tabId); return 0; } // paused while it was being drawn
     clearTimeout(overlayTimers.get(tabId));
     overlayTimers.set(tabId, setTimeout(() => removeOverlay(tabId), OVERLAY_IDLE_MS));
     const v = Number(res && res[0] ? res[0].result : 0);
@@ -324,17 +335,22 @@ async function overlay(ctx, tabId, op) {
     return 0;
   }
 }
+// Fire and forget, outside any command's budget: it must also work after a command was cancelled or the user paused.
+function overlayNow(tabId, op) {
+  try {
+    Promise.resolve(chrome.scripting.executeScript({ target: { tabId }, func: pageOverlay, args: [op] })).catch(() => {});
+  } catch (e) {}
+}
 function removeOverlay(tabId) {
   clearTimeout(overlayTimers.get(tabId));
   overlayTimers.delete(tabId);
-  try {
-    Promise.resolve(chrome.scripting.executeScript({ target: { tabId }, func: pageOverlay, args: [{ kind: 'remove' }] })).catch(() => {});
-  } catch (e) {}
+  overlayNow(tabId, { kind: 'remove' });
 }
-// Moves the cursor to the target and waits until it has visibly arrived.
+// Moves the cursor to the target and waits until it has visibly arrived. Returns the time waited (0: no glide).
 async function glide(ctx, tabId, op) {
   const ms = await overlay(ctx, tabId, Object.assign({ kind: 'point' }, op));
   if (ms) await sleep(ms + 30);
+  return ms;
 }
 
 // ---------- page functions (serialized into the page) ----------
@@ -455,15 +471,20 @@ function pageOverlay(op) {
   const ID = '__grok_chrome_overlay__';
   const SVGNS = 'http://www.w3.org/2000/svg';
   const EASE = 'cubic-bezier(0.22, 1, 0.36, 1)';
+  // The cursor eases in and out, so it is still visibly moving until the moment it arrives (and the click fires).
+  const GLIDE_EASE = 'cubic-bezier(0.4, 0, 0.2, 1)';
+  // Backstop: the service worker removes the overlay after 45 s idle. If it can't (it was stopped, or the extension
+  // was reloaded or disabled), the overlay removes itself.
+  const SELF_REMOVE_MS = 60000;
   const reduce = !!(window.matchMedia && matchMedia('(prefers-reduced-motion: reduce)').matches);
+  // A background tab renders nothing and its animations never finish: skip effects there, and never wait for them.
+  const unseen = document.visibilityState === 'hidden';
   let host = document.getElementById(ID);
   let g = host && host.__grokChrome;
   if (!g || !g.root.isConnected) {
-    if (op.kind === 'remove' || op.kind === 'conceal' || op.kind === 'reveal' || op.kind === 'click' || op.kind === 'type') {
-      if (op.kind === 'remove' && host) host.remove();
-      if (op.kind !== 'click' && op.kind !== 'type') return 0;
-    }
+    // A host without state belongs to a previous extension context (reload, update): nobody else can clean it up.
     if (host) host.remove();
+    if (op.kind === 'remove' || op.kind === 'conceal' || op.kind === 'reveal' || !document.documentElement) return 0;
     host = document.createElement('div');
     host.id = ID;
     host.setAttribute('aria-hidden', 'true');
@@ -475,7 +496,7 @@ function pageOverlay(op) {
     const css = [
       ':host{all:initial}',
       '*{box-sizing:border-box}',
-      '.wrap{position:fixed;inset:0;pointer-events:none;opacity:0;transition:opacity .35s ease;font:600 12px/1 -apple-system,BlinkMacSystemFont,"SF Pro Text","Inter","Segoe UI",Roboto,Helvetica,Arial,sans-serif;-webkit-font-smoothing:antialiased}',
+      '.wrap{position:fixed;inset:0;pointer-events:none;opacity:0;transition:opacity .35s ease;font:600 12px/16px -apple-system,BlinkMacSystemFont,"SF Pro Text","Inter","Segoe UI",Roboto,Helvetica,Arial,sans-serif;-webkit-font-smoothing:antialiased}',
       '.wrap.on{opacity:1}',
       '.wrap.hidden{visibility:hidden}',
       '.frame{position:fixed;inset:0;box-shadow:inset 0 0 0 2px rgba(56,189,248,.45),inset 0 0 24px rgba(56,189,248,.14)}',
@@ -499,6 +520,7 @@ function pageOverlay(op) {
       '.ring{position:fixed;width:56px;height:56px;margin:-28px 0 0 -28px;border-radius:50%;border:2px solid rgba(125,211,252,.95);box-shadow:0 0 16px rgba(56,189,248,.6),inset 0 0 10px rgba(56,189,248,.35)}',
       '.core{position:fixed;width:12px;height:12px;margin:-6px 0 0 -6px;border-radius:50%;background:#fff;box-shadow:0 0 12px 3px rgba(56,189,248,.85)}',
       '.hl{position:fixed;border-radius:8px;box-shadow:0 0 0 2px rgba(56,189,248,.9),0 0 0 6px rgba(56,189,248,.16),0 0 26px rgba(56,189,248,.38);background:rgba(56,189,248,.07)}',
+      '@media (prefers-reduced-motion:reduce){.frame::after,.busy .dot{animation:none}.pill{transform:none;transition:opacity .35s ease}.cursor svg{transition:none}}',
     ].join('\n');
     try { const s = new CSSStyleSheet(); s.replaceSync(css); root.adoptedStyleSheets = [s]; }
     catch (e) { const st = document.createElement('style'); st.textContent = css; root.appendChild(st); }
@@ -520,15 +542,38 @@ function pageOverlay(op) {
     const act = el('span', 'act', pill);
     el('span', 'dot', pill);
     const cursor = el('div', 'cursor', wrap);
-    // Lightning-bolt pointer: tip at (2,2), zig-zag tail. White fill, ink outline, soft shadow + cyan glow.
+    // Lightning-bolt pointer: tip at (2.2, 2.2) in the viewBox = 2.5 CSS px (TIP below), zig-zag tail.
+    // White fill, ink outline, soft shadow + cyan glow.
     svg(30, 37, '0 0 26 32', 'M2.2 2.2 2.2 22.6 7.6 17.6 6 29.4 18.6 13.4H11.9L16.7 2.2Z', { fill: '#ffffff', stroke: '#0b0d12', 'stroke-width': '1.7', 'stroke-linejoin': 'round' }, cursor);
-    g = { root, wrap, fx, act, cursor, x: null, y: null, busyTimer: 0 };
+    g = { root, wrap, fx, act, cursor, x: null, y: null, busyTimer: 0, idleTimer: 0, glide: null, concealed: 0 };
     host.__grokChrome = g;
-    (document.documentElement || document).appendChild(host);
+    document.documentElement.appendChild(host);
     void wrap.offsetWidth; // commit the hidden state so the fade-in runs
   }
   const TIP = 2.5; // the bolt's tip, in CSS px from the cursor box's corner
-  const place = (x, y) => { g.cursor.style.transform = 'translate3d(' + (x - TIP) + 'px,' + (y - TIP) + 'px,0)'; };
+  const at = (x, y) => 'translate3d(' + (x - TIP) + 'px,' + (y - TIP) + 'px,0)';
+  const place = (x, y) => { g.cursor.style.transform = at(x, y); g.x = x; g.y = y; };
+  // Stops a glide that is still running and returns where the cursor visibly is at that moment.
+  const haltGlide = () => {
+    const a = g.glide;
+    g.glide = null;
+    if (!a || a.playState !== 'running') return null;
+    let pos = null;
+    try { const m = new DOMMatrixReadOnly(getComputedStyle(g.cursor).transform); pos = { x: m.m41 + TIP, y: m.m42 + TIP }; } catch (e) {}
+    a.cancel();
+    return pos && Number.isFinite(pos.x) && Number.isFinite(pos.y) ? pos : null;
+  };
+  const close = () => {
+    clearTimeout(g.idleTimer);
+    clearTimeout(g.busyTimer);
+    host.id = ID + '-closing';
+    host.__grokChrome = null;
+    if (unseen) { host.remove(); return; }
+    const a = g.wrap.animate([{ opacity: 1 }, { opacity: 0 }], { duration: 260, easing: 'ease-out', fill: 'forwards' });
+    a.finished.then(() => host.remove(), () => host.remove());
+  };
+  clearTimeout(g.idleTimer);
+  if (op.kind !== 'remove') g.idleTimer = setTimeout(close, SELF_REMOVE_MS);
   const label = (text) => {
     g.wrap.classList.add('on');
     if (text != null) g.act.textContent = String(text).slice(0, 40);
@@ -541,15 +586,13 @@ function pageOverlay(op) {
     let n = null;
     try { n = document.querySelector(selector); } catch (e) { return null; }
     if (!n) return null;
-    let r = n.getBoundingClientRect();
-    if (r.bottom < 0 || r.top > innerHeight || r.right < 0 || r.left > innerWidth) {
-      n.scrollIntoView({ block: 'center', inline: 'center', behavior: 'instant' });
-      r = n.getBoundingClientRect();
-    }
+    // Scroll exactly as pageFocus will, so the field doesn't move away from the cursor and the highlight afterwards.
+    n.scrollIntoView({ block: 'center', behavior: 'instant' });
+    const r = n.getBoundingClientRect();
     return { left: r.left, top: r.top, width: r.width, height: r.height };
   };
   const highlight = (r) => {
-    if (!r || r.width < 1 || r.height < 1) return;
+    if (unseen || !r || r.width < 1 || r.height < 1) return;
     const pad = 4;
     const b = document.createElement('div');
     b.className = 'hl';
@@ -563,6 +606,7 @@ function pageOverlay(op) {
     a.finished.then(() => b.remove(), () => b.remove());
   };
   const ripple = (x, y) => {
+    if (unseen) return;
     const mk = (cls, frames, opts) => {
       const n = document.createElement('div');
       n.className = cls; n.style.left = x + 'px'; n.style.top = y + 'px';
@@ -576,15 +620,10 @@ function pageOverlay(op) {
   };
   switch (op.kind) {
     case 'show': label(op.label); return 0;
-    case 'conceal': g.wrap.classList.add('hidden'); return 0;
-    case 'reveal': g.wrap.classList.remove('hidden'); return 0;
-    case 'remove': {
-      host.id = ID + '-closing';
-      host.__grokChrome = null;
-      const a = g.wrap.animate([{ opacity: 1 }, { opacity: 0 }], { duration: 260, easing: 'ease-out', fill: 'forwards' });
-      a.finished.then(() => host.remove(), () => host.remove());
-      return 0;
-    }
+    // Counted: with two screenshots in flight, the first reveal must not uncover the second capture.
+    case 'conceal': g.concealed++; g.wrap.classList.add('hidden'); return 0;
+    case 'reveal': g.concealed = Math.max(0, g.concealed - 1); if (!g.concealed) g.wrap.classList.remove('hidden'); return 0;
+    case 'remove': close(); return 0;
     case 'point': {
       label(op.label);
       let x = op.x, y = op.y;
@@ -595,22 +634,33 @@ function pageOverlay(op) {
       }
       if (!(Number.isFinite(x) && Number.isFinite(y))) return 0;
       g.pending = r;
-      let fromX = g.x, fromY = g.y;
+      // Interrupted mid-flight: carry on from where the cursor is, not from where it was heading.
+      const mid = haltGlide();
+      let fromX = mid ? mid.x : g.x, fromY = mid ? mid.y : g.y;
       if (fromX == null) { fromX = Math.max(40, innerWidth - 72); fromY = Math.max(40, innerHeight - 64); }
-      const dist = Math.hypot(x - fromX, y - fromY);
-      const ms = reduce ? 0 : Math.round(Math.min(560, Math.max(260, 220 + dist * 0.32)));
-      const from = 'translate3d(' + (fromX - TIP) + 'px,' + (fromY - TIP) + 'px,0)';
+      const dx = x - fromX, dy = y - fromY, dist = Math.hypot(dx, dy);
       place(x, y);
       g.cursor.classList.add('shown');
-      if (ms) g.cursor.animate([{ transform: from }, { transform: g.cursor.style.transform }], { duration: ms, easing: EASE });
-      g.x = x; g.y = y;
+      // No glide (and no wait) when nobody can see it: reduced motion, a background tab, or already there.
+      if (reduce || unseen || dist < 2) return 0;
+      const ms = Math.round(Math.min(560, Math.max(260, 220 + dist * 0.32)));
+      // A slightly bowed path, like a hand moving a mouse: points on a quadratic curve, eased as one movement.
+      const bow = Math.min(28, dist * 0.09) * (dx >= 0 ? -1 : 1);
+      const cx = fromX + dx / 2 - (dy / dist) * bow, cy = fromY + dy / 2 + (dx / dist) * bow;
+      const frames = [];
+      for (let i = 0; i <= 12; i++) {
+        const t = i / 12, u = 1 - t;
+        frames.push({ transform: at(u * u * fromX + 2 * u * t * cx + t * t * x, u * u * fromY + 2 * u * t * cy + t * t * y) });
+      }
+      g.glide = g.cursor.animate(frames, { duration: ms, easing: GLIDE_EASE });
       return ms;
     }
     case 'click': {
       label(op.label);
       const x = op.x != null ? op.x : g.x, y = op.y != null ? op.y : g.y;
       if (x != null) {
-        if (g.x == null) { place(x, y); g.x = x; g.y = y; g.cursor.classList.add('shown'); }
+        // Snap to the click point if the cursor isn't on it (no glide before, or the target moved meanwhile).
+        if (g.x !== x || g.y !== y) { haltGlide(); place(x, y); g.cursor.classList.add('shown'); }
         g.cursor.classList.add('press');
         setTimeout(() => g.cursor.classList.remove('press'), 170);
         ripple(x, y);
@@ -744,9 +794,13 @@ const handlers = {
   async click(a, ctx) {
     const tabId = tid(a);
     if (!a.selector) throw new Error('selector required');
-    const c = await run(ctx, tabId, pageCenter, [a.selector]);
+    let c = await run(ctx, tabId, pageCenter, [a.selector]);
     if (!c) throw new Error('no element matches ' + a.selector);
-    await glide(ctx, tabId, { x: c.x, y: c.y, rect: c.rect, label: 'Clicking' });
+    if (await glide(ctx, tabId, { x: c.x, y: c.y, rect: c.rect, label: 'Clicking' })) {
+      // The page had time to move while the cursor travelled (layout shift, a banner sliding in): measure again,
+      // so the click lands where the element is now, as it would without the overlay.
+      c = (await run(ctx, tabId, pageCenter, [a.selector])) || c;
+    }
     await overlay(ctx, tabId, { kind: 'click', x: c.x, y: c.y, rect: c.rect, label: 'Clicking' });
     if (c.ok) {
       try {
@@ -807,14 +861,19 @@ const handlers = {
   },
   async screenshot(a, ctx) {
     const tabId = tid(a);
-    // Keep the overlay out of the agent's screenshots.
-    const hid = overlayTimers.has(tabId) && ctx.overlay !== false;
-    if (hid) await overlay(ctx, tabId, { kind: 'conceal' });
+    // Keep the overlay out of the agent's screenshots. Also when this request has overlay: false but an earlier one
+    // drew it, and when the service worker restarted and no longer knows it drew one.
+    const hid = overlayTimers.has(tabId) || ctx.overlay !== false;
+    if (hid) {
+      try {
+        await withTimeout(chrome.scripting.executeScript({ target: { tabId }, func: pageOverlay, args: [{ kind: 'conceal' }] }), remaining(ctx, OVERLAY_STEP_MS), 'overlay');
+      } catch (e) { if (ctx.cancelled) throw e; }
+    }
     try {
       const r = await cdp(ctx, tabId, 'Page.captureScreenshot', { format: 'png', fromSurface: true });
       return { format: 'png', data: r.data };
     } finally {
-      if (hid) await overlay(ctx, tabId, { kind: 'reveal' }).catch(() => {});
+      if (hid) overlayNow(tabId, { kind: 'reveal' }); // always, even if the capture failed or was cancelled
     }
   },
 };
