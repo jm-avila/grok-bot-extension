@@ -461,7 +461,7 @@ function pageSetValue(selector, text) {
   return true;
 }
 
-// ---------- visual overlay: lightning-bolt cursor, click ripple, target highlight, viewport frame + badge ----------
+// ---------- visual overlay: Stealth Dart cursor, click ripple, target highlight, viewport frame + badge ----------
 // Serialized into the page's isolated world. It lives in a closed shadow root on <html>, outside <body>, so it never
 // shows up in text (body.innerText) or snapshot (querySelectorAll doesn't pierce shadow roots, and snapshot also skips
 // [data-grok-chrome-overlay]). pointer-events: none, so it never takes a click. Built with DOM APIs only (no innerHTML:
@@ -505,7 +505,7 @@ function pageOverlay(op) {
       '.busy .frame::after{animation-duration:1.2s}',
       '.pill{position:fixed;top:12px;right:12px;display:flex;align-items:center;gap:7px;height:28px;padding:0 11px 0 9px;border-radius:999px;background:rgba(10,12,16,.80);-webkit-backdrop-filter:blur(10px) saturate(150%);backdrop-filter:blur(10px) saturate(150%);border:1px solid rgba(56,189,248,.40);box-shadow:0 8px 24px rgba(0,0,0,.30),0 0 18px rgba(56,189,248,.18),inset 0 1px 0 rgba(255,255,255,.06);color:#f5f9fc;letter-spacing:.01em;white-space:nowrap;transform:translateY(-8px) scale(.96);opacity:0;transition:opacity .35s ease,transform .5s ' + EASE + '}',
       '.on .pill{opacity:1;transform:none}',
-      '.pill svg{width:13px;height:13px;flex:none;filter:drop-shadow(0 0 4px rgba(56,189,248,.85))}',
+      '.pill svg{width:15px;height:15px;flex:none;filter:drop-shadow(0 0 4px rgba(56,189,248,.85))}',
       '.name{font-weight:650}',
       '.act{font-weight:500;color:rgba(186,230,253,.82);max-width:180px;overflow:hidden;text-overflow:ellipsis;transition:opacity .2s ease}',
       '.act:empty{display:none}',
@@ -513,9 +513,9 @@ function pageOverlay(op) {
       '.dot{width:6px;height:6px;border-radius:50%;background:#38bdf8;box-shadow:0 0 6px rgba(56,189,248,.9)}',
       '.busy .dot{animation:ping 1s cubic-bezier(0,0,.2,1) infinite}',
       '@keyframes ping{0%{box-shadow:0 0 0 0 rgba(56,189,248,.75),0 0 6px rgba(56,189,248,.9)}100%{box-shadow:0 0 0 8px rgba(56,189,248,0),0 0 6px rgba(56,189,248,.9)}}',
-      '.cursor{position:fixed;left:0;top:0;width:30px;height:37px;opacity:0;transition:opacity .25s ease;will-change:transform}',
+      '.cursor{position:fixed;left:0;top:0;width:32px;height:32px;opacity:0;transition:opacity .25s ease;will-change:transform}',
       '.cursor.shown{opacity:1}',
-      '.cursor svg{display:block;overflow:visible;transform-origin:2.5px 2.5px;transition:transform .16s ' + EASE + ';filter:drop-shadow(0 2px 2.5px rgba(0,0,0,.45)) drop-shadow(0 0 7px rgba(56,189,248,.55))}',
+      '.cursor svg{display:block;overflow:visible;transform-origin:5px 4px;transition:transform .16s ' + EASE + ';filter:drop-shadow(0 2px 2.5px rgba(0,0,0,.45)) drop-shadow(0 0 7px rgba(56,189,248,.55))}',
       '.cursor.press svg{transform:scale(.8)}',
       '.ring{position:fixed;width:56px;height:56px;margin:-28px 0 0 -28px;border-radius:50%;border:2px solid rgba(125,211,252,.95);box-shadow:0 0 16px rgba(56,189,248,.6),inset 0 0 10px rgba(56,189,248,.35)}',
       '.core{position:fixed;width:12px;height:12px;margin:-6px 0 0 -6px;border-radius:50%;background:#fff;box-shadow:0 0 12px 3px rgba(56,189,248,.85)}',
@@ -525,33 +525,38 @@ function pageOverlay(op) {
     try { const s = new CSSStyleSheet(); s.replaceSync(css); root.adoptedStyleSheets = [s]; }
     catch (e) { const st = document.createElement('style'); st.textContent = css; root.appendChild(st); }
     const el = (tag, cls, parent) => { const n = document.createElement(tag); if (cls) n.className = cls; (parent || root).appendChild(n); return n; };
-    const svg = (w, h, vb, d, attrs, parent) => {
+    // Stealth Dart (the icon design): white upper facet, slate lower facet, ink outline, cyan core line.
+    // Built with createElementNS only (Trusted Types / CSP safe), like the rest of the overlay.
+    const dart = (size, vb, parent) => {
       const s = document.createElementNS(SVGNS, 'svg');
-      s.setAttribute('width', w); s.setAttribute('height', h); s.setAttribute('viewBox', vb);
-      const p = document.createElementNS(SVGNS, 'path');
-      p.setAttribute('d', d);
-      for (const k in attrs) p.setAttribute(k, attrs[k]);
-      s.appendChild(p); parent.appendChild(s); return s;
+      s.setAttribute('width', size); s.setAttribute('height', size); s.setAttribute('viewBox', vb); s.setAttribute('fill', 'none');
+      const part = (d, attrs) => { const p = document.createElementNS(SVGNS, 'path'); p.setAttribute('d', d); for (const k in attrs) p.setAttribute(k, attrs[k]); s.appendChild(p); };
+      part('M10 8L54 27L35 34L27 54L10 8Z', { fill: '#FFFFFF', stroke: '#0B1220', 'stroke-width': '3.2', 'stroke-linejoin': 'round' });
+      part('M10 8L35 34L27 54L10 8Z', { fill: '#CBD5E1', stroke: '#0B1220', 'stroke-width': '2.4', 'stroke-linejoin': 'round' });
+      part('M15 13L34 33', { stroke: '#38BDF8', 'stroke-width': '3.2', 'stroke-linecap': 'round' });
+      parent.appendChild(s);
+      return s;
     };
     const wrap = el('div', 'wrap');
     el('div', 'frame', wrap);
     const fx = el('div', 'fx', wrap);
     const pill = el('div', 'pill', wrap);
-    svg(13, 13, '0 0 24 24', 'M13.5 1.5 4 13.6h6.6L9.2 22.5l10.8-13h-6.9z', { fill: '#7dd3fc', stroke: '#e0f2fe', 'stroke-width': '1', 'stroke-linejoin': 'round' }, pill);
+    dart(15, '6 4 52 52', pill); // cropped to the dart, so it fills the badge
     el('span', 'name', pill).textContent = 'Grok Bot';
     const act = el('span', 'act', pill);
     el('span', 'dot', pill);
     const cursor = el('div', 'cursor', wrap);
-    // Lightning-bolt pointer: tip at (2.2, 2.2) in the viewBox = 2.5 CSS px (TIP below), zig-zag tail.
-    // White fill, ink outline, soft shadow + cyan glow.
-    svg(30, 37, '0 0 26 32', 'M2.2 2.2 2.2 22.6 7.6 17.6 6 29.4 18.6 13.4H11.9L16.7 2.2Z', { fill: '#ffffff', stroke: '#0b0d12', 'stroke-width': '1.7', 'stroke-linejoin': 'round' }, cursor);
+    // Stealth Dart pointer, 32x32 with viewBox 0 0 64 64: its nose tip (10, 8) lands at (5, 4) CSS px (TIP_X/TIP_Y below).
+    // Soft shadow + cyan glow.
+    dart(32, '0 0 64 64', cursor);
     g = { root, wrap, fx, act, cursor, x: null, y: null, busyTimer: 0, idleTimer: 0, glide: null, concealed: 0 };
     host.__grokChrome = g;
     document.documentElement.appendChild(host);
     void wrap.offsetWidth; // commit the hidden state so the fade-in runs
   }
-  const TIP = 2.5; // the bolt's tip, in CSS px from the cursor box's corner
-  const at = (x, y) => 'translate3d(' + (x - TIP) + 'px,' + (y - TIP) + 'px,0)';
+  // The dart's nose tip, in CSS px from the cursor box's corner: (10, 8) of the 64-unit viewBox drawn at 32 px = x 1/2.
+  const TIP_X = 5, TIP_Y = 4;
+  const at = (x, y) => 'translate3d(' + (x - TIP_X) + 'px,' + (y - TIP_Y) + 'px,0)';
   const place = (x, y) => { g.cursor.style.transform = at(x, y); g.x = x; g.y = y; };
   // Stops a glide that is still running and returns where the cursor visibly is at that moment.
   const haltGlide = () => {
@@ -559,7 +564,7 @@ function pageOverlay(op) {
     g.glide = null;
     if (!a || a.playState !== 'running') return null;
     let pos = null;
-    try { const m = new DOMMatrixReadOnly(getComputedStyle(g.cursor).transform); pos = { x: m.m41 + TIP, y: m.m42 + TIP }; } catch (e) {}
+    try { const m = new DOMMatrixReadOnly(getComputedStyle(g.cursor).transform); pos = { x: m.m41 + TIP_X, y: m.m42 + TIP_Y }; } catch (e) {}
     a.cancel();
     return pos && Number.isFinite(pos.x) && Number.isFinite(pos.y) ? pos : null;
   };

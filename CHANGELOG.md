@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.4.1
+
+- New icon and on-page cursor: **Stealth Dart**, a white-and-slate pointer with a cyan core, on the same dark rounded tile. The extension icons (16, 32, 48, 128 px) and the README image use it, and so do the on-page cursor and the badge in the "Grok Bot" status pill. The dart's nose tip sits exactly on the click point.
+
 ## 0.4.0
 
 See at a glance which tabs the agent is driving, and what it's doing in them.

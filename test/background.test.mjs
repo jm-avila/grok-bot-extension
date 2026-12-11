@@ -36,7 +36,7 @@ function load({ session = {}, connectThrows = false, preAttached = [], tabGroups
   const chrome = {
     runtime: {
       id: 'fakeextid', lastError: null,
-      getManifest: () => ({ version: '0.4.0' }),
+      getManifest: () => ({ version: '0.4.1' }),
       connectNative() { if (chrome._connectThrows) throw new Error('Specified native messaging host not found.'); const p = makePort(); ports.push(p); return p; },
       onStartup: event(), onInstalled: event(),
     },
@@ -166,7 +166,7 @@ test('says hello with version, protocol and browser info', async () => {
   await h.ready();
   const hello = h.posted.find((m) => m.type === 'hello');
   assert.equal(hello.protocol, 2);
-  assert.equal(hello.version, '0.4.0');
+  assert.equal(hello.version, '0.4.1');
   assert.equal(hello.browser, 'FakeChrome/1.0');
   assert.equal(hello.extensionId, 'fakeextid');
   assert.equal(h.badge.text, 'ON');
@@ -451,7 +451,7 @@ test('without chrome.tabGroups (or when grouping fails) every command still work
 
 // ---------- 0.4.0: on-page overlay ----------
 
-test('click glides the bolt cursor to the target, waits for it, ripples, then clicks', async () => {
+test('click glides the dart cursor to the target, waits for it, ripples, then clicks', async () => {
   const h = load({ overlayResult: { point: 300 } });
   const tab = (await h.send('open', { url: 'https://example.com/' })).result.id;
   const before = h.scripts.length;
@@ -742,7 +742,7 @@ function fakePage(h, { reduce = false, hidden = false } = {}) {
   h.ctx.window = h.ctx;
   return page;
 }
-const at = (x, y) => 'translate3d(' + (x - 2.5) + 'px,' + (y - 2.5) + 'px,0)';
+const at = (x, y) => 'translate3d(' + (x - 5) + 'px,' + (y - 4) + 'px,0)';
 
 test('overlay page: one inert host on <html>, reused; a stale host from an earlier extension context is replaced', () => {
   const h = load();
@@ -789,20 +789,34 @@ test('overlay page: remove, conceal and reveal never build an overlay, and clear
   assert.equal(page.animations.length, 0);
 });
 
-test('overlay page: the bolt\'s tip is the hot spot and rests exactly on the target', () => {
+test('overlay page: the dart\'s nose tip is the hot spot and rests exactly on the target', () => {
   const h = load();
   const page = fakePage(h);
   page.op({ kind: 'point', x: 300, y: 200, label: 'Clicking' });
   const cursor = page.part('cursor');
   assert.equal(cursor.style.transform, at(300, 200));
-  const svg = cursor.children[0], d = svg.children[0].attrs.d;
-  const scale = Number(svg.attrs.width) / Number(svg.attrs.viewBox.split(' ')[2]);
-  const nums = d.match(/\d+(\.\d+)?/g).map(Number);
-  assert.ok(d.startsWith('M2.2 2.2 '), 'the path starts at the tip');
-  assert.equal(Math.min(...nums), 2.2, 'no vertex is further up or left than the tip');
-  assert.ok(Math.abs(2.2 * scale - 2.5) < 0.1, 'tip at ' + 2.2 * scale + ' px, hot spot at 2.5 px');
-  assert.match(h.get('pageOverlay').toString(), /transform-origin:2\.5px 2\.5px/, 'the press animation scales around the tip');
+  const svg = cursor.children[0];
+  assert.equal(svg.attrs.viewBox, '0 0 64 64');
+  assert.equal(svg.children.length, 3, 'two facets and the cyan core, built as DOM nodes');
+  const scale = Number(svg.attrs.width) / 64;
+  assert.ok(svg.children[0].attrs.d.startsWith('M10 8') && svg.children[1].attrs.d.startsWith('M10 8'), 'both facets start at the nose tip (10, 8)');
+  const verts = svg.children.flatMap((p) => p.attrs.d.match(/-?\d+(\.\d+)?/g).map(Number));
+  assert.ok(Math.min(...verts.filter((_, i) => i % 2 === 0)) >= 10 && Math.min(...verts.filter((_, i) => i % 2 === 1)) >= 8, 'nothing sticks out past the nose tip');
+  assert.equal(10 * scale, 5, 'tip x');
+  assert.equal(8 * scale, 4, 'tip y');
+  assert.match(h.get('pageOverlay').toString(), /transform-origin:5px 4px/, 'the press animation scales around the tip');
 });
+
+test('overlay page: the status badge shows the Stealth Dart too', () => {
+  const h = load();
+  const page = fakePage(h);
+  page.op({ kind: 'show', label: 'Ready' });
+  const pill = page.part('pill');
+  const svg = pill.children.find((c) => c.tagName === 'svg');
+  assert.ok(svg, 'badge has an icon');
+  assert.deepEqual(svg.children.map((c) => c.attrs.d), ['M10 8L54 27L35 34L27 54L10 8Z', 'M10 8L35 34L27 54L10 8Z', 'M15 13L34 33']);
+});
+
 
 test('overlay page: glide time grows with distance, eases in and out, and ends on the target', () => {
   const h = load();
@@ -814,7 +828,7 @@ test('overlay page: glide time grows with distance, eases in and out, and ends o
   assert.equal(a.frames.at(-1).transform, at(100, 100));
   assert.deepEqual([a.opts.duration, a.opts.easing, a.opts.fill], [560, 'cubic-bezier(0.4, 0, 0.2, 1)', undefined]);
   const mid = /translate3d\(([-\d.]+)px,([-\d.]+)px/.exec(a.frames[6].transform).slice(1).map(Number);
-  const off = Math.hypot(mid[0] + 2.5 - 614, mid[1] + 2.5 - 418); // distance from the straight line's midpoint
+  const off = Math.hypot(mid[0] + 5 - 614, mid[1] + 4 - 418); // distance from the straight line's midpoint
   assert.ok(off > 5 && off <= 28, 'slightly bowed path, off by ' + off);
   a.finish();
   assert.equal(page.op({ kind: 'point', x: 400, y: 100 }), Math.round(220 + 300 * 0.32));
@@ -830,7 +844,7 @@ test('overlay page: a glide interrupted mid-flight continues from where the curs
   const page = fakePage(h);
   page.op({ kind: 'point', x: 100, y: 100 });
   const [first] = page.cursorAnims();
-  page.part('cursor').computedTransform = 'matrix(1, 0, 0, 1, 597.5, 397.5)'; // halfway there
+  page.part('cursor').computedTransform = 'matrix(1, 0, 0, 1, 595, 396)'; // halfway there (tip at 600, 400)
   page.op({ kind: 'point', x: 900, y: 300 });
   const second = page.cursorAnims()[1];
   assert.equal(first.cancelled, true, 'the old glide no longer fights the new one');

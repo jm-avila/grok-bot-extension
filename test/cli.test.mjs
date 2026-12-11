@@ -139,7 +139,7 @@ test('screenshot files are mode 600, even when overwriting', async (t) => {
 });
 
 test('status: paused exits 3; protocol mismatch warns on stderr', async (t) => {
-  let ext = { connected: true, version: '0.4.0', protocol: PROTOCOL, paused: true, attachedTabs: [], agentTabs: [1], browser: 'FakeChrome/1' };
+  let ext = { connected: true, version: '0.4.1', protocol: PROTOCOL, paused: true, attachedTabs: [], agentTabs: [1], browser: 'FakeChrome/1' };
   const h = await fakeHost(t, () => ({ ok: true, result: { host: { pid: 1, startedAt: 'now', protocol: PROTOCOL }, extension: ext } }));
   const p = await cli(h.home, ['status']);
   assert.equal(p.code, 3);

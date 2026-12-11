@@ -131,7 +131,7 @@ test('migrates a 0.2 install: marker, links and extension marker are renamed; re
   const marker = fs.readFileSync(path.join(s.prefix, '.grok-chrome-install'), 'utf8');
   assert.match(marker, new RegExp('^extension_dir=' + path.join(s.prefix, 'extension') + '$', 'm'));
   assert.match(marker, new RegExp('^link_dir=' + s.bin + '$', 'm'));
-  assert.match(marker, /^version=0\.4\.0$/m);
+  assert.match(marker, /^version=0\.4\.1$/m);
   assert.deepEqual(fs.readdirSync(s.bin), ['grok-chrome'], 'old links replaced by one new link');
   assert.equal(fs.realpathSync(path.join(s.bin, 'grok-chrome')), fs.realpathSync(path.join(s.prefix, 'bin/grok-chrome')));
   const ext = path.join(s.prefix, 'extension');

@@ -9,7 +9,7 @@ import { encodeFrame, FrameDecoder, PROTOCOL } from '../host/protocol.mjs';
 import { ROOT, tmpDir, waitFor, canConnect, rpc, mode, sleep, cleanEnv } from './helpers.mjs';
 
 // hello: the extension's hello message (null = send none, like an extension that hasn't connected yet).
-function startHost(t, home, extraEnv = {}, hello = { type: 'hello', version: '0.4.0', protocol: PROTOCOL, browser: 'FakeChrome/1' }) {
+function startHost(t, home, extraEnv = {}, hello = { type: 'hello', version: '0.4.1', protocol: PROTOCOL, browser: 'FakeChrome/1' }) {
   const child = spawn(process.execPath, [path.join(ROOT, 'host/host.mjs'), 'chrome-extension://test/'], {
     env: cleanEnv(Object.assign({ GROK_CHROME_HOME: home }, extraEnv)),
     stdio: ['pipe', 'pipe', 'pipe'],
@@ -48,7 +48,7 @@ test('relays a command with id mapping, and status reports both sides', async (t
 
   const st = rpc(sock, { id: 2, cmd: 'status' });
   const ping = await h.next((m) => m.cmd === 'ping');
-  h.send({ id: ping.id, ok: true, result: { version: '0.4.0', protocol: PROTOCOL, paused: false } });
+  h.send({ id: ping.id, ok: true, result: { version: '0.4.1', protocol: PROTOCOL, paused: false } });
   const s = await st;
   assert.equal(s.ok, true);
   assert.equal(s.result.host.protocol, PROTOCOL);

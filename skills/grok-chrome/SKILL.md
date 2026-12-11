@@ -39,7 +39,7 @@ $E close "$T"
 - `click` sends real mouse events. If it reports `method: "dom", covered: true`, a modal or overlay is in the way; check with a screenshot.
 - `open`/`goto` print "still loading" on stderr after 30 s; the tab exists anyway.
 - `GROK_CHROME_JSON=1` prints raw JSON.
-- Your tabs show up in a cyan "Grok Bot" tab group, and the user sees a bolt cursor glide to what you click or type into. That adds about 0.3 to 0.6 s per click/type in a tab the user can see (background tabs don't wait); `GROK_CHROME_NO_OVERLAY=1` skips it when speed matters more than showing your work.
+- Your tabs show up in a cyan "Grok Bot" tab group, and the user sees a dart cursor glide to what you click or type into. That adds about 0.3 to 0.6 s per click/type in a tab the user can see (background tabs don't wait); `GROK_CHROME_NO_OVERLAY=1` skips it when speed matters more than showing your work.
 
 ## Rules
 
