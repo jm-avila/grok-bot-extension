@@ -24,6 +24,7 @@ export const USAGE = [
   'flags: --force (or GROK_CHROME_FORCE=1) acts on a tab the agent did not open. Only with the user\'s permission.',
   '       --  ends flag parsing.',
   'env:   GROK_CHROME_JSON=1 prints raw JSON results. GROK_CHROME_HOME sets the install dir.',
+  '       GROK_CHROME_NO_OVERLAY=1 hides the on-page cursor, click ripples and "Grok Bot" badge.',
 ].join('\n');
 
 export class UsageError extends Error {}
@@ -74,6 +75,7 @@ export function parseArgs(argv, { env = {}, readStdin = () => fs.readFileSync(0,
   if (flags.has('--id') && cmd !== 'open') throw new UsageError('--id only applies to open');
   const force = flags.has('--force') || isOn(getEnv(env, 'GROK_CHROME_FORCE'));
   if (force && 'tabId' in args) args.force = true;
+  if (isOn(getEnv(env, 'GROK_CHROME_NO_OVERLAY'))) args.overlay = false;
   return { cmd, args, opts: { idOnly: flags.has('--id'), out: cmd === 'screenshot' ? a[1] : undefined } };
 }
 

@@ -85,6 +85,14 @@ Then click the **reload** icon on the extension's card in `chrome://extensions`.
 
 Upgrading: re-running `./install.sh` migrates a previous install automatically, keeps your key (same extension ID) and prints what to reload in Chrome.
 
+## What you see while the agent works
+
+- **A "Grok Bot" tab group.** Every tab the agent opens lands in a cyan **Grok Bot** group in the tab strip, so you always know which tabs are the agent's.
+- **A lightning-bolt cursor.** Before each `click` or `type`, a white bolt cursor glides to the target, then you see a ripple where it clicks and a brief highlight around the element.
+- **A frame and a badge.** A thin cyan glow around the page and a **⚡ Grok Bot · Clicking** badge in the top-right corner mark the tab being driven. They fade out after 45 s without commands, or right away when you pause.
+
+The overlay ignores the mouse, is hidden from screen readers and stays out of `text`, `snapshot` and `screenshot`. Set `GROK_CHROME_NO_OVERLAY=1` to turn it off.
+
 ## Commands
 
 ~~~
@@ -104,7 +112,7 @@ grok-chrome eval <tabId> <js|->             Runtime.evaluate (awaits promises); 
 grok-chrome screenshot <tabId> [path.png]   PNG, works on background tabs (default dir ~/.grok-chrome/shots)
 ~~~
 
-Flags: `--force` (or `GROK_CHROME_FORCE=1`) acts on a tab the agent didn't open. `--` ends flag parsing. `GROK_CHROME_JSON=1` prints raw JSON. `open` and `goto` print a warning on stderr if the page is still loading after 30 s.
+Flags: `--force` (or `GROK_CHROME_FORCE=1`) acts on a tab the agent didn't open. `--` ends flag parsing. `GROK_CHROME_JSON=1` prints raw JSON. `GROK_CHROME_NO_OVERLAY=1` hides the on-page cursor and badge. `open` and `goto` print a warning on stderr if the page is still loading after 30 s.
 
 ## Limits
 

@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.4.0
+
+See at a glance which tabs the agent is driving, and what it's doing in them.
+
+- **"Grok Bot" tab group.** Every tab the agent opens goes into a cyan "Grok Bot" tab group in its window (created on first use, found again by title after a restart). Agent tabs you drag out are put back when the agent next acts on them; tabs you move into your own group stay there, and your own tabs are never grouped. Browsers without tab groups skip this. New permission: `tabGroups`.
+- **On-page overlay.** A white lightning-bolt cursor glides to each target before `click` and `type` (the click waits until it arrives), with a click ripple and a short highlight around the element. A thin glowing frame and a "Grok Bot" badge with the current action mark the driven tab. It sits in a closed shadow root outside `<body>` with `pointer-events: none`, so it never takes clicks and never appears in `text`, `snapshot` or `screenshot`. It fades out after 45 s idle or when you pause, honors reduced motion, and `GROK_CHROME_NO_OVERLAY=1` turns it off.
+- New request argument `overlay: false` (protocol unchanged).
+
 ## 0.3.1
 
 - New extension icon (black rounded square with a white lightning-bolt cursor) in extension/icons/, used for the extension and the toolbar button, and shown at the top of the README.

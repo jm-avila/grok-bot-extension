@@ -12,7 +12,7 @@
 # Safety: refuses /, $HOME, shallow paths, the source checkout, and non-empty directories that are not an install.
 set -euo pipefail
 
-VERSION=0.3.1
+VERSION=0.4.0
 HOST_NAME=com.grok.chrome_bridge
 CLI_NAME=grok-chrome
 MARKER=.grok-chrome-install

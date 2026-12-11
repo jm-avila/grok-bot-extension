@@ -17,6 +17,14 @@ const LOAD_TIMEOUT_MS = 30000;
 const RECONNECT_MIN_MS = 3000;
 const RECONNECT_MAX_MS = 60000;
 const NAME = 'Grok Bot Extension';
+// Tabs the agent drives are collected in one tab group per window.
+const GROUP_TITLE = 'Grok Bot';
+const GROUP_COLOR = 'cyan';
+// The on-page overlay fades out after this long without a command (and when paused).
+const OVERLAY_IDLE_MS = 45000;
+const OVERLAY_MAX_GLIDE_MS = 800;
+// Status shown in the overlay badge while a command runs.
+const OVERLAY_LABELS = { activate: 'Focused', text: 'Reading page', snapshot: 'Scanning page', eval: 'Running script', press: 'Pressing keys' };
 // Commands limited to agent-opened tabs unless forced. tabs, status (ping) and open always work.
 const OWNED_ONLY = new Set(['goto', 'close', 'activate', 'text', 'snapshot', 'click', 'type', 'press', 'eval', 'screenshot']);
 
@@ -43,7 +51,10 @@ function saveState() {
 }
 async function setPaused(p) {
   state.paused = p;
-  if (p) for (const tabId of Array.from(attached.keys())) await detach(tabId);
+  if (p) {
+    for (const tabId of Array.from(attached.keys())) await detach(tabId);
+    for (const tabId of Array.from(overlayTimers.keys())) removeOverlay(tabId);
+  }
   await saveState();
   updateBadge();
 }
@@ -162,6 +173,8 @@ chrome.tabs.onRemoved.addListener((tabId) => {
   clearTimeout(attached.get(tabId));
   attached.delete(tabId);
   removedEarly.add(tabId);
+  clearTimeout(overlayTimers.get(tabId));
+  overlayTimers.delete(tabId);
   state.agentTabs.delete(tabId);
   ready.then(() => { removedEarly.delete(tabId); saveState(); });
 });
@@ -258,6 +271,72 @@ function tabInfo(t) {
   return { id: t.id, windowId: t.windowId, active: t.active, title: t.title, url: t.url, status: t.status, agent: state.agentTabs.has(t.id) };
 }
 
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+
+// ---------- "Grok Bot" tab group ----------
+// Puts an agent tab into this window's "Grok Bot" group (found by title, so it survives service-worker restarts),
+// creating the group if needed. Never throws: browsers without tab groups just skip it. A tab the user moved into
+// another group stays there. One grouping at a time per window, so concurrent opens can't create two groups.
+const groupLocks = new Map(); // windowId -> Promise
+async function groupTab(tabId) {
+  if (typeof chrome.tabGroups === 'undefined' || !chrome.tabGroups || typeof chrome.tabs.group !== 'function') return null;
+  try {
+    const { windowId } = await chrome.tabs.get(tabId);
+    const prev = groupLocks.get(windowId) || Promise.resolve();
+    const p = prev.catch(() => {}).then(() => joinGroup(tabId));
+    groupLocks.set(windowId, p);
+    try { return await p; } finally { if (groupLocks.get(windowId) === p) groupLocks.delete(windowId); }
+  } catch (e) {
+    console.warn('tab grouping skipped', e);
+    return null;
+  }
+}
+async function joinGroup(tabId) {
+  const tab = await chrome.tabs.get(tabId);
+  const none = chrome.tabGroups.TAB_GROUP_ID_NONE != null ? chrome.tabGroups.TAB_GROUP_ID_NONE : -1;
+  if (tab.groupId != null && tab.groupId !== none) return tab.groupId;
+  const groups = await chrome.tabGroups.query({ windowId: tab.windowId, title: GROUP_TITLE });
+  const mine = groups.find((x) => x.title === GROUP_TITLE);
+  if (mine) {
+    await chrome.tabs.group({ groupId: mine.id, tabIds: [tabId] });
+    return mine.id;
+  }
+  const groupId = await chrome.tabs.group({ tabIds: [tabId], createProperties: { windowId: tab.windowId } });
+  await chrome.tabGroups.update(groupId, { title: GROUP_TITLE, color: GROUP_COLOR, collapsed: false });
+  return groupId;
+}
+
+// ---------- overlay driver ----------
+// Runs pageOverlay in the tab. Best effort: a page that refuses scripts (chrome://, Web Store) just has no overlay,
+// and an overlay failure never fails the command. Returns the cursor's glide time in ms.
+const overlayTimers = new Map(); // tabId -> fade-out timer
+async function overlay(ctx, tabId, op) {
+  if (!ctx || ctx.overlay === false || state.paused) return 0;
+  try {
+    const ms = remaining(ctx, 3000);
+    const res = await withTimeout(chrome.scripting.executeScript({ target: { tabId }, func: pageOverlay, args: [op] }), ms, 'overlay');
+    clearTimeout(overlayTimers.get(tabId));
+    overlayTimers.set(tabId, setTimeout(() => removeOverlay(tabId), OVERLAY_IDLE_MS));
+    const v = Number(res && res[0] ? res[0].result : 0);
+    return Number.isFinite(v) && v > 0 ? Math.min(v, OVERLAY_MAX_GLIDE_MS) : 0;
+  } catch (e) {
+    if (ctx.cancelled) throw e;
+    return 0;
+  }
+}
+function removeOverlay(tabId) {
+  clearTimeout(overlayTimers.get(tabId));
+  overlayTimers.delete(tabId);
+  try {
+    Promise.resolve(chrome.scripting.executeScript({ target: { tabId }, func: pageOverlay, args: [{ kind: 'remove' }] })).catch(() => {});
+  } catch (e) {}
+}
+// Moves the cursor to the target and waits until it has visibly arrived.
+async function glide(ctx, tabId, op) {
+  const ms = await overlay(ctx, tabId, Object.assign({ kind: 'point' }, op));
+  if (ms) await sleep(ms + 30);
+}
+
 // ---------- page functions (serialized into the page) ----------
 function pageText(limit) {
   const t = document.body ? document.body.innerText : '';
@@ -289,6 +368,7 @@ function pageSnapshot(limit) {
   const out = [];
   for (const el of document.querySelectorAll(q)) {
     if (out.length >= limit) break;
+    if (el.closest('[data-grok-chrome-overlay]')) continue; // never index the agent's own overlay
     const r = el.getBoundingClientRect();
     if (r.width < 1 || r.height < 1) continue;
     const cs = getComputedStyle(el);
@@ -311,7 +391,7 @@ function pageCenter(selector) {
   const x = r.left + r.width / 2, y = r.top + r.height / 2;
   const hit = document.elementFromPoint(x, y);
   const ok = !!hit && (hit === el || el.contains(hit));
-  return { x, y, ok, tag: el.tagName.toLowerCase() };
+  return { x, y, ok, tag: el.tagName.toLowerCase(), rect: { left: r.left, top: r.top, width: r.width, height: r.height } };
 }
 function pageDomClick(selector) {
   const el = document.querySelector(selector);
@@ -363,6 +443,190 @@ function pageSetValue(selector, text) {
   el.dispatchEvent(new Event('input', { bubbles: true }));
   el.dispatchEvent(new Event('change', { bubbles: true }));
   return true;
+}
+
+// ---------- visual overlay: lightning-bolt cursor, click ripple, target highlight, viewport frame + badge ----------
+// Serialized into the page's isolated world. It lives in a closed shadow root on <html>, outside <body>, so it never
+// shows up in text (body.innerText) or snapshot (querySelectorAll doesn't pierce shadow roots, and snapshot also skips
+// [data-grok-chrome-overlay]). pointer-events: none, so it never takes a click. Built with DOM APIs only (no innerHTML:
+// Trusted Types pages) and a constructed stylesheet (CSP-friendly), animated with the Web Animations API.
+// Returns how long the caller should wait for the cursor to arrive (ms).
+function pageOverlay(op) {
+  const ID = '__grok_chrome_overlay__';
+  const SVGNS = 'http://www.w3.org/2000/svg';
+  const EASE = 'cubic-bezier(0.22, 1, 0.36, 1)';
+  const reduce = !!(window.matchMedia && matchMedia('(prefers-reduced-motion: reduce)').matches);
+  let host = document.getElementById(ID);
+  let g = host && host.__grokChrome;
+  if (!g || !g.root.isConnected) {
+    if (op.kind === 'remove' || op.kind === 'conceal' || op.kind === 'reveal' || op.kind === 'click' || op.kind === 'type') {
+      if (op.kind === 'remove' && host) host.remove();
+      if (op.kind !== 'click' && op.kind !== 'type') return 0;
+    }
+    if (host) host.remove();
+    host = document.createElement('div');
+    host.id = ID;
+    host.setAttribute('aria-hidden', 'true');
+    host.setAttribute('data-grok-chrome-overlay', '1');
+    host.setAttribute('inert', '');
+    const hs = { all: 'initial', position: 'fixed', inset: '0', 'pointer-events': 'none', 'z-index': '2147483647', display: 'block', margin: '0', padding: '0', border: '0', background: 'none', overflow: 'visible', contain: 'layout style size' };
+    for (const k in hs) host.style.setProperty(k, hs[k], 'important');
+    const root = host.attachShadow({ mode: 'closed' });
+    const css = [
+      ':host{all:initial}',
+      '*{box-sizing:border-box}',
+      '.wrap{position:fixed;inset:0;pointer-events:none;opacity:0;transition:opacity .35s ease;font:600 12px/1 -apple-system,BlinkMacSystemFont,"SF Pro Text","Inter","Segoe UI",Roboto,Helvetica,Arial,sans-serif;-webkit-font-smoothing:antialiased}',
+      '.wrap.on{opacity:1}',
+      '.wrap.hidden{visibility:hidden}',
+      '.frame{position:fixed;inset:0;box-shadow:inset 0 0 0 2px rgba(56,189,248,.45),inset 0 0 24px rgba(56,189,248,.14)}',
+      '.frame::after{content:"";position:absolute;inset:0;box-shadow:inset 0 0 0 2px rgba(125,211,252,.55),inset 0 0 42px rgba(56,189,248,.24);opacity:0;animation:breathe 3.2s ease-in-out infinite}',
+      '@keyframes breathe{0%,100%{opacity:0}50%{opacity:1}}',
+      '.busy .frame::after{animation-duration:1.2s}',
+      '.pill{position:fixed;top:12px;right:12px;display:flex;align-items:center;gap:7px;height:28px;padding:0 11px 0 9px;border-radius:999px;background:rgba(10,12,16,.80);-webkit-backdrop-filter:blur(10px) saturate(150%);backdrop-filter:blur(10px) saturate(150%);border:1px solid rgba(56,189,248,.40);box-shadow:0 8px 24px rgba(0,0,0,.30),0 0 18px rgba(56,189,248,.18),inset 0 1px 0 rgba(255,255,255,.06);color:#f5f9fc;letter-spacing:.01em;white-space:nowrap;transform:translateY(-8px) scale(.96);opacity:0;transition:opacity .35s ease,transform .5s ' + EASE + '}',
+      '.on .pill{opacity:1;transform:none}',
+      '.pill svg{width:13px;height:13px;flex:none;filter:drop-shadow(0 0 4px rgba(56,189,248,.85))}',
+      '.name{font-weight:650}',
+      '.act{font-weight:500;color:rgba(186,230,253,.82);max-width:180px;overflow:hidden;text-overflow:ellipsis;transition:opacity .2s ease}',
+      '.act:empty{display:none}',
+      '.act::before{content:"\\00b7";margin-right:7px;color:rgba(255,255,255,.35)}',
+      '.dot{width:6px;height:6px;border-radius:50%;background:#38bdf8;box-shadow:0 0 6px rgba(56,189,248,.9)}',
+      '.busy .dot{animation:ping 1s cubic-bezier(0,0,.2,1) infinite}',
+      '@keyframes ping{0%{box-shadow:0 0 0 0 rgba(56,189,248,.75),0 0 6px rgba(56,189,248,.9)}100%{box-shadow:0 0 0 8px rgba(56,189,248,0),0 0 6px rgba(56,189,248,.9)}}',
+      '.cursor{position:fixed;left:0;top:0;width:30px;height:37px;opacity:0;transition:opacity .25s ease;will-change:transform}',
+      '.cursor.shown{opacity:1}',
+      '.cursor svg{display:block;overflow:visible;transform-origin:2.5px 2.5px;transition:transform .16s ' + EASE + ';filter:drop-shadow(0 2px 2.5px rgba(0,0,0,.45)) drop-shadow(0 0 7px rgba(56,189,248,.55))}',
+      '.cursor.press svg{transform:scale(.8)}',
+      '.ring{position:fixed;width:56px;height:56px;margin:-28px 0 0 -28px;border-radius:50%;border:2px solid rgba(125,211,252,.95);box-shadow:0 0 16px rgba(56,189,248,.6),inset 0 0 10px rgba(56,189,248,.35)}',
+      '.core{position:fixed;width:12px;height:12px;margin:-6px 0 0 -6px;border-radius:50%;background:#fff;box-shadow:0 0 12px 3px rgba(56,189,248,.85)}',
+      '.hl{position:fixed;border-radius:8px;box-shadow:0 0 0 2px rgba(56,189,248,.9),0 0 0 6px rgba(56,189,248,.16),0 0 26px rgba(56,189,248,.38);background:rgba(56,189,248,.07)}',
+    ].join('\n');
+    try { const s = new CSSStyleSheet(); s.replaceSync(css); root.adoptedStyleSheets = [s]; }
+    catch (e) { const st = document.createElement('style'); st.textContent = css; root.appendChild(st); }
+    const el = (tag, cls, parent) => { const n = document.createElement(tag); if (cls) n.className = cls; (parent || root).appendChild(n); return n; };
+    const svg = (w, h, vb, d, attrs, parent) => {
+      const s = document.createElementNS(SVGNS, 'svg');
+      s.setAttribute('width', w); s.setAttribute('height', h); s.setAttribute('viewBox', vb);
+      const p = document.createElementNS(SVGNS, 'path');
+      p.setAttribute('d', d);
+      for (const k in attrs) p.setAttribute(k, attrs[k]);
+      s.appendChild(p); parent.appendChild(s); return s;
+    };
+    const wrap = el('div', 'wrap');
+    el('div', 'frame', wrap);
+    const fx = el('div', 'fx', wrap);
+    const pill = el('div', 'pill', wrap);
+    svg(13, 13, '0 0 24 24', 'M13.5 1.5 4 13.6h6.6L9.2 22.5l10.8-13h-6.9z', { fill: '#7dd3fc', stroke: '#e0f2fe', 'stroke-width': '1', 'stroke-linejoin': 'round' }, pill);
+    el('span', 'name', pill).textContent = 'Grok Bot';
+    const act = el('span', 'act', pill);
+    el('span', 'dot', pill);
+    const cursor = el('div', 'cursor', wrap);
+    // Lightning-bolt pointer: tip at (2,2), zig-zag tail. White fill, ink outline, soft shadow + cyan glow.
+    svg(30, 37, '0 0 26 32', 'M2.2 2.2 2.2 22.6 7.6 17.6 6 29.4 18.6 13.4H11.9L16.7 2.2Z', { fill: '#ffffff', stroke: '#0b0d12', 'stroke-width': '1.7', 'stroke-linejoin': 'round' }, cursor);
+    g = { root, wrap, fx, act, cursor, x: null, y: null, busyTimer: 0 };
+    host.__grokChrome = g;
+    (document.documentElement || document).appendChild(host);
+    void wrap.offsetWidth; // commit the hidden state so the fade-in runs
+  }
+  const TIP = 2.5; // the bolt's tip, in CSS px from the cursor box's corner
+  const place = (x, y) => { g.cursor.style.transform = 'translate3d(' + (x - TIP) + 'px,' + (y - TIP) + 'px,0)'; };
+  const label = (text) => {
+    g.wrap.classList.add('on');
+    if (text != null) g.act.textContent = String(text).slice(0, 40);
+    g.wrap.classList.add('busy');
+    clearTimeout(g.busyTimer);
+    g.busyTimer = setTimeout(() => { g.wrap.classList.remove('busy'); }, 1600);
+  };
+  const rectOf = (selector) => {
+    if (!selector) return null;
+    let n = null;
+    try { n = document.querySelector(selector); } catch (e) { return null; }
+    if (!n) return null;
+    let r = n.getBoundingClientRect();
+    if (r.bottom < 0 || r.top > innerHeight || r.right < 0 || r.left > innerWidth) {
+      n.scrollIntoView({ block: 'center', inline: 'center', behavior: 'instant' });
+      r = n.getBoundingClientRect();
+    }
+    return { left: r.left, top: r.top, width: r.width, height: r.height };
+  };
+  const highlight = (r) => {
+    if (!r || r.width < 1 || r.height < 1) return;
+    const pad = 4;
+    const b = document.createElement('div');
+    b.className = 'hl';
+    b.style.left = (r.left - pad) + 'px'; b.style.top = (r.top - pad) + 'px';
+    b.style.width = (r.width + pad * 2) + 'px'; b.style.height = (r.height + pad * 2) + 'px';
+    g.fx.appendChild(b);
+    const a = b.animate([
+      { opacity: 0, transform: 'scale(1.06)' }, { opacity: 1, transform: 'scale(1)', offset: 0.18 },
+      { opacity: 1, transform: 'scale(1)', offset: 0.7 }, { opacity: 0, transform: 'scale(1)' },
+    ], { duration: reduce ? 400 : 900, easing: 'ease-out' });
+    a.finished.then(() => b.remove(), () => b.remove());
+  };
+  const ripple = (x, y) => {
+    const mk = (cls, frames, opts) => {
+      const n = document.createElement('div');
+      n.className = cls; n.style.left = x + 'px'; n.style.top = y + 'px';
+      g.fx.appendChild(n);
+      n.animate(frames, opts).finished.then(() => n.remove(), () => n.remove());
+    };
+    if (reduce) { mk('core', [{ opacity: 1 }, { opacity: 0 }], { duration: 300 }); return; }
+    mk('core', [{ transform: 'scale(.4)', opacity: 1 }, { transform: 'scale(1.2)', opacity: 0.9, offset: 0.3 }, { transform: 'scale(.6)', opacity: 0 }], { duration: 420, easing: 'ease-out' });
+    mk('ring', [{ transform: 'scale(.15)', opacity: 1 }, { transform: 'scale(1)', opacity: 0 }], { duration: 620, easing: EASE });
+    mk('ring', [{ transform: 'scale(.15)', opacity: 0.8 }, { transform: 'scale(1.45)', opacity: 0 }], { duration: 760, delay: 90, easing: EASE, fill: 'backwards' });
+  };
+  switch (op.kind) {
+    case 'show': label(op.label); return 0;
+    case 'conceal': g.wrap.classList.add('hidden'); return 0;
+    case 'reveal': g.wrap.classList.remove('hidden'); return 0;
+    case 'remove': {
+      host.id = ID + '-closing';
+      host.__grokChrome = null;
+      const a = g.wrap.animate([{ opacity: 1 }, { opacity: 0 }], { duration: 260, easing: 'ease-out', fill: 'forwards' });
+      a.finished.then(() => host.remove(), () => host.remove());
+      return 0;
+    }
+    case 'point': {
+      label(op.label);
+      let x = op.x, y = op.y;
+      const r = op.rect || rectOf(op.selector);
+      if (r && (x == null || y == null)) {
+        x = op.action === 'type' ? r.left + Math.min(18, r.width / 2) : r.left + r.width / 2;
+        y = r.top + r.height / 2;
+      }
+      if (!(Number.isFinite(x) && Number.isFinite(y))) return 0;
+      g.pending = r;
+      let fromX = g.x, fromY = g.y;
+      if (fromX == null) { fromX = Math.max(40, innerWidth - 72); fromY = Math.max(40, innerHeight - 64); }
+      const dist = Math.hypot(x - fromX, y - fromY);
+      const ms = reduce ? 0 : Math.round(Math.min(560, Math.max(260, 220 + dist * 0.32)));
+      const from = 'translate3d(' + (fromX - TIP) + 'px,' + (fromY - TIP) + 'px,0)';
+      place(x, y);
+      g.cursor.classList.add('shown');
+      if (ms) g.cursor.animate([{ transform: from }, { transform: g.cursor.style.transform }], { duration: ms, easing: EASE });
+      g.x = x; g.y = y;
+      return ms;
+    }
+    case 'click': {
+      label(op.label);
+      const x = op.x != null ? op.x : g.x, y = op.y != null ? op.y : g.y;
+      if (x != null) {
+        if (g.x == null) { place(x, y); g.x = x; g.y = y; g.cursor.classList.add('shown'); }
+        g.cursor.classList.add('press');
+        setTimeout(() => g.cursor.classList.remove('press'), 170);
+        ripple(x, y);
+      }
+      highlight(op.rect || g.pending || rectOf(op.selector));
+      g.pending = null;
+      return 0;
+    }
+    case 'type': {
+      label(op.label);
+      highlight(op.rect || g.pending || rectOf(op.selector));
+      g.pending = null;
+      return 0;
+    }
+    default: return 0;
+  }
 }
 
 // ---------- keys ----------
@@ -434,26 +698,30 @@ const handlers = {
     };
   },
   async tabs() { return (await chrome.tabs.query({})).map(tabInfo); },
-  async open(a) {
+  async open(a, ctx) {
     if (!a.url) throw new Error('url required');
     const t = await chrome.tabs.create({ url: a.url, active: false });
     state.agentTabs.add(t.id);
     await saveState();
+    const grouping = groupTab(t.id);
     const w = waitLoad(t.id);
     // The load may have finished before the listener was registered.
     const now = await chrome.tabs.get(t.id).catch(() => null);
     if (now && now.status === 'complete') w.done({ timedOut: false });
     const r = await w.promise;
+    await grouping;
+    await overlay(ctx, t.id, { kind: 'show', label: 'Ready' });
     const info = tabInfo(await chrome.tabs.get(t.id));
     if (r.timedOut) info.timedOut = true;
     return info;
   },
-  async goto(a) {
+  async goto(a, ctx) {
     const tabId = tid(a);
     if (!a.url) throw new Error('url required');
     const w = waitLoad(tabId, { requireLoading: true });
     try { await chrome.tabs.update(tabId, { url: a.url }); } catch (e) { w.done({}); throw e; }
     const r = await w.promise;
+    await overlay(ctx, tabId, { kind: 'show', label: 'Loaded' });
     const info = tabInfo(await chrome.tabs.get(tabId));
     if (r.timedOut) info.timedOut = true;
     return info;
@@ -478,6 +746,8 @@ const handlers = {
     if (!a.selector) throw new Error('selector required');
     const c = await run(ctx, tabId, pageCenter, [a.selector]);
     if (!c) throw new Error('no element matches ' + a.selector);
+    await glide(ctx, tabId, { x: c.x, y: c.y, rect: c.rect, label: 'Clicking' });
+    await overlay(ctx, tabId, { kind: 'click', x: c.x, y: c.y, rect: c.rect, label: 'Clicking' });
     if (c.ok) {
       try {
         const base = { x: c.x, y: c.y, button: 'left', clickCount: 1 };
@@ -498,6 +768,8 @@ const handlers = {
     const tabId = tid(a);
     if (!a.selector) throw new Error('selector required');
     const text = String(a.text == null ? '' : a.text);
+    await glide(ctx, tabId, { selector: a.selector, action: 'type', label: 'Typing' });
+    await overlay(ctx, tabId, { kind: 'type', selector: a.selector, label: 'Typing' });
     if (a.clear) {
       const cleared = await run(ctx, tabId, pageClear, [a.selector]);
       if (!cleared) throw new Error('no element matches ' + a.selector);
@@ -535,8 +807,15 @@ const handlers = {
   },
   async screenshot(a, ctx) {
     const tabId = tid(a);
-    const r = await cdp(ctx, tabId, 'Page.captureScreenshot', { format: 'png', fromSurface: true });
-    return { format: 'png', data: r.data };
+    // Keep the overlay out of the agent's screenshots.
+    const hid = overlayTimers.has(tabId) && ctx.overlay !== false;
+    if (hid) await overlay(ctx, tabId, { kind: 'conceal' });
+    try {
+      const r = await cdp(ctx, tabId, 'Page.captureScreenshot', { format: 'png', fromSurface: true });
+      return { format: 'png', data: r.data };
+    } finally {
+      if (hid) await overlay(ctx, tabId, { kind: 'reveal' }).catch(() => {});
+    }
   },
 };
 
@@ -569,6 +848,12 @@ async function onMessage(msg) {
     const h = Object.prototype.hasOwnProperty.call(handlers, cmd) ? handlers[cmd] : null;
     if (!h) throw new Error('unknown cmd ' + cmd);
     checkAllowed(cmd, args);
+    ctx.overlay = args.overlay !== false;
+    if (args.tabId != null && cmd !== 'close') {
+      const tabId = Number(args.tabId);
+      if (state.agentTabs.has(tabId)) groupTab(tabId); // fire and forget; never fails the command
+      if (OVERLAY_LABELS[cmd]) await overlay(ctx, tabId, { kind: 'show', label: OVERLAY_LABELS[cmd] });
+    }
     reply = { id, ok: true, result: await h(args, ctx) };
   } catch (e) {
     reply = { id, ok: false, error: String((e && e.message) || e) };

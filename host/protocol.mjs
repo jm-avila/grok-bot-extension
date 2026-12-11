@@ -4,7 +4,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import os from 'node:os';
 
-export const VERSION = '0.3.1';
+export const VERSION = '0.4.0';
 // Bumped when host <-> extension messages change. `grok-chrome status` warns on a mismatch
 // (usually: the extension was not reloaded after an update).
 export const PROTOCOL = 2;
@@ -94,8 +94,8 @@ export class LineDecoder {
 
 // ---- client request validation (the host forwards only these) ----
 // Field types: 'tab' = non-negative integer tab id, 'str' = non-empty string, 'str?' = optional string,
-// 'bool?' = optional boolean, 'int?' = optional positive integer.
-const COMMON = { force: 'bool?' };
+// 'bool?' = optional boolean, 'int?' = optional positive integer. overlay: false turns off the on-page overlay.
+const COMMON = { force: 'bool?', overlay: 'bool?' };
 export const COMMANDS = {
   status: {},
   tabs: {},

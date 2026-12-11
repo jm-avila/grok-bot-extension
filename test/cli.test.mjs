@@ -139,7 +139,7 @@ test('screenshot files are mode 600, even when overwriting', async (t) => {
 });
 
 test('status: paused exits 3; protocol mismatch warns on stderr', async (t) => {
-  let ext = { connected: true, version: '0.3.1', protocol: PROTOCOL, paused: true, attachedTabs: [], agentTabs: [1], browser: 'FakeChrome/1' };
+  let ext = { connected: true, version: '0.4.0', protocol: PROTOCOL, paused: true, attachedTabs: [], agentTabs: [1], browser: 'FakeChrome/1' };
   const h = await fakeHost(t, () => ({ ok: true, result: { host: { pid: 1, startedAt: 'now', protocol: PROTOCOL }, extension: ext } }));
   const p = await cli(h.home, ['status']);
   assert.equal(p.code, 3);
@@ -157,4 +157,12 @@ test('GROK_CHROME_HOME selects the install dir', async (t) => {
   assert.equal(ok.code, 0, ok.err);
   const bad = await cli(path.join(h.home, 'nope'), ['tabs']);
   assert.notEqual(bad.code, 0);
+});
+
+test('GROK_CHROME_NO_OVERLAY=1 sends overlay: false', async () => {
+  const { parseArgs } = await import('../cli/cli.mjs');
+  assert.equal(parseArgs(['click', '3', 'button'], { env: { GROK_CHROME_NO_OVERLAY: '1' } }).args.overlay, false);
+  assert.equal(parseArgs(['open', 'https://x'], { env: { GROK_CHROME_NO_OVERLAY: 'yes' } }).args.overlay, false);
+  assert.equal(parseArgs(['click', '3', 'button'], { env: { GROK_CHROME_NO_OVERLAY: '0' } }).args.overlay, undefined);
+  assert.equal(parseArgs(['click', '3', 'button']).args.overlay, undefined);
 });

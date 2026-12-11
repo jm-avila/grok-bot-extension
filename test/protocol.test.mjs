@@ -63,6 +63,8 @@ test('validateRequest: allowlist, types and unknown args', () => {
   assert.match(validateRequest({ cmd: 'eval', args: { tabId: 1, js: '' } }), /must not be empty/);
   assert.match(validateRequest({ cmd: 'eval', args: { tabId: 1, js: 'x', force: 'yes' } }), /true or false/);
   assert.match(validateRequest({ cmd: 'tabs', args: { evil: 1 } }), /unknown argument/);
+  assert.equal(validateRequest({ cmd: 'click', args: { tabId: 3, selector: 'a', overlay: false } }), null);
+  assert.match(validateRequest({ cmd: 'click', args: { tabId: 3, selector: 'a', overlay: 'no' } }), /true or false/);
   assert.match(validateRequest(null), /JSON object/);
 });
 

@@ -14,7 +14,7 @@ function event() {
   return { addListener: (f) => ls.add(f), removeListener: (f) => ls.delete(f), fire: (...a) => [...ls].map((f) => f(...a)), get size() { return ls.size; } };
 }
 
-function load({ session = {}, connectThrows = false, preAttached = [] } = {}) {
+function load({ session = {}, connectThrows = false, preAttached = [], tabGroups = false, overlayResult = {}, overlayThrows = false } = {}) {
   const posted = [];
   const waiters = [];
   const makePort = () => ({
@@ -27,10 +27,13 @@ function load({ session = {}, connectThrows = false, preAttached = [] } = {}) {
   const dbg = { attached: new Set(preAttached), attachCalls: 0, detachCalls: 0, commands: [], gate: null };
   const badge = {};
   const timers = [];
+  const scripts = []; // { name, args } of every chrome.scripting.executeScript call
+  const groups = new Map(); // fake tab groups: id -> { id, windowId, title, color, collapsed }
+  let nextGroup = 500;
   const chrome = {
     runtime: {
       id: 'fakeextid', lastError: null,
-      getManifest: () => ({ version: '0.3.1' }),
+      getManifest: () => ({ version: '0.4.0' }),
       connectNative() { if (chrome._connectThrows) throw new Error('Specified native messaging host not found.'); const p = makePort(); ports.push(p); return p; },
       onStartup: event(), onInstalled: event(),
     },
@@ -66,7 +69,7 @@ function load({ session = {}, connectThrows = false, preAttached = [] } = {}) {
     },
     tabs: {
       async create({ url }) {
-        const t = { id: nextTab++, windowId: 1, active: false, title: 'T', url, status: 'complete' };
+        const t = { id: nextTab++, windowId: 1, active: false, title: 'T', url, status: 'complete', groupId: -1 };
         tabs.set(t.id, t);
         return Object.assign({}, t, { status: 'loading' }); // finished loading before anyone listened
       },
@@ -76,24 +79,56 @@ function load({ session = {}, connectThrows = false, preAttached = [] } = {}) {
       async query() { return [...tabs.values()].map((t) => Object.assign({}, t)); },
       onUpdated: event(), onRemoved: event(),
     },
+    tabGroups: tabGroups ? {
+      TAB_GROUP_ID_NONE: -1,
+      async query({ windowId, title }) {
+        return [...groups.values()].filter((x) => (windowId == null || x.windowId === windowId) && (title == null || x.title === title)).map((x) => Object.assign({}, x));
+      },
+      async update(id, p) { const x = groups.get(id); if (!x) throw new Error('No group with id: ' + id); Object.assign(x, p); return Object.assign({}, x); },
+    } : undefined,
     scripting: {
-      async executeScript({ func }) {
+      async executeScript({ func, args }) {
+        scripts.push({ name: func.name, args: JSON.parse(JSON.stringify(args || [])) });
+        if (func.name === 'pageOverlay') {
+          if (overlayThrows) throw new Error('Cannot access contents of the page.');
+          return [{ result: overlayResult[args[0].kind] }];
+        }
         const r = { pageCenter: { x: 10, y: 20, ok: true, tag: 'button' }, pageText: { text: 'hi', title: 'T', url: 'u' }, pageFocus: true, pageClear: true, pageDomClick: true }[func.name];
         return [{ result: r }];
       },
     },
     windows: { async update() {} },
   };
+  if (tabGroups) {
+    // Like Chrome: grouping is async, and a new group starts untitled and grey.
+    chrome.tabs.group = async ({ groupId, tabIds, createProperties }) => {
+      await sleep(2);
+      let id = groupId;
+      if (id == null) { id = nextGroup++; groups.set(id, { id, windowId: (createProperties && createProperties.windowId) || 1, title: '', color: 'grey', collapsed: false }); }
+      else if (!groups.has(id)) throw new Error('No group with id: ' + id);
+      for (const t of tabIds) tabs.get(t).groupId = id;
+      return id;
+    };
+  } else {
+    delete chrome.tabGroups;
+  }
   const quiet = { log() {}, warn() {}, error() {}, info() {} };
   const ctx = vm.createContext({
     chrome, navigator: { userAgent: 'FakeChrome/1.0' }, console: quiet,
-    setTimeout: (fn, ms) => { timers.push({ fn, ms }); return timers.length; },
+    // Short timers (the overlay's glide wait) really run, right away; long ones are only recorded.
+    setTimeout: (fn, ms) => {
+      const t = { fn, ms };
+      timers.push(t);
+      if (ms <= 1000) setTimeout(() => { if (!t.cleared) fn(); }, 0);
+      return timers.length;
+    },
     clearTimeout: (id) => { if (id && timers[id - 1]) timers[id - 1].cleared = true; },
   });
   vm.runInContext(SRC, ctx, { filename: 'background.js' });
   let n = 0;
   const h = {
-    chrome, ctx, posted, ports, tabs, dbg, badge, timers,
+    chrome, ctx, posted, ports, tabs, dbg, badge, timers, scripts, groups,
+    overlayOps: () => scripts.filter((s) => s.name === 'pageOverlay').map((s) => s.args[0]),
     port: () => ports[ports.length - 1],
     get: (expr) => vm.runInContext(expr, ctx),
     ready: () => vm.runInContext('ready', ctx),
@@ -108,7 +143,7 @@ function load({ session = {}, connectThrows = false, preAttached = [] } = {}) {
       return Object.assign(p, { id });
     },
     addUserTab(url = 'https://bank.example/') {
-      const t = { id: nextTab++, windowId: 1, active: true, title: 'User', url, status: 'complete' };
+      const t = { id: nextTab++, windowId: 1, active: true, title: 'User', url, status: 'complete', groupId: -1 };
       tabs.set(t.id, t);
       return t.id;
     },
@@ -121,7 +156,7 @@ test('says hello with version, protocol and browser info', async () => {
   await h.ready();
   const hello = h.posted.find((m) => m.type === 'hello');
   assert.equal(hello.protocol, 2);
-  assert.equal(hello.version, '0.3.1');
+  assert.equal(hello.version, '0.4.0');
   assert.equal(hello.browser, 'FakeChrome/1.0');
   assert.equal(hello.extensionId, 'fakeextid');
   assert.equal(h.badge.text, 'ON');
@@ -339,4 +374,164 @@ test('re-attaching after "not attached" clears the old idle timer', async () => 
   h.dbg.attached.delete(tab); // Chrome dropped the session without onDetach
   assert.equal((await h.send('eval', { tabId: tab, js: '1' })).ok, true);
   assert.equal(idle().length, 1, 'only the new session has a live idle timer');
+});
+
+// ---------- 0.4.0: "Grok Bot" tab group ----------
+
+test('open puts the tab into a new cyan "Grok Bot" group, and later tabs join it', async () => {
+  const h = load({ tabGroups: true });
+  const a = (await h.send('open', { url: 'https://example.com/' })).result.id;
+  const b = (await h.send('open', { url: 'https://example.org/' })).result.id;
+  assert.equal(h.groups.size, 1);
+  const [g] = [...h.groups.values()];
+  assert.deepEqual([g.title, g.color, g.collapsed], ['Grok Bot', 'cyan', false]);
+  assert.equal(h.tabs.get(a).groupId, g.id);
+  assert.equal(h.tabs.get(b).groupId, g.id);
+});
+
+test('concurrent opens in one window still make a single group', async () => {
+  const h = load({ tabGroups: true });
+  const rs = await Promise.all([1, 2, 3].map((i) => h.send('open', { url: 'https://example.com/' + i })));
+  assert.deepEqual(rs.map((r) => r.ok), [true, true, true]);
+  assert.equal(h.groups.size, 1);
+  assert.equal(new Set(rs.map((r) => h.tabs.get(r.result.id).groupId)).size, 1);
+});
+
+test('an existing "Grok Bot" group (e.g. after a service-worker restart) is reused', async () => {
+  const h = load({ tabGroups: true });
+  h.groups.set(42, { id: 42, windowId: 1, title: 'Grok Bot', color: 'cyan', collapsed: false });
+  h.groups.set(43, { id: 43, windowId: 1, title: 'Work', color: 'red', collapsed: false });
+  const tab = (await h.send('open', { url: 'https://example.com/' })).result.id;
+  assert.equal(h.tabs.get(tab).groupId, 42);
+  assert.equal(h.groups.size, 2);
+});
+
+test('acting on an ungrouped agent tab groups it; user tabs and user-chosen groups are left alone', async () => {
+  const h = load({ tabGroups: true });
+  const tab = (await h.send('open', { url: 'https://example.com/' })).result.id;
+  const gid = h.tabs.get(tab).groupId;
+  h.tabs.get(tab).groupId = -1; // the user dragged it out of the group
+  assert.equal((await h.send('eval', { tabId: tab, js: '1' })).ok, true);
+  await sleep(20);
+  assert.equal(h.tabs.get(tab).groupId, gid);
+  h.groups.set(77, { id: 77, windowId: 1, title: 'Mine', color: 'red', collapsed: false });
+  h.tabs.get(tab).groupId = 77; // the user moved it into their own group
+  await h.send('eval', { tabId: tab, js: '1' });
+  await sleep(20);
+  assert.equal(h.tabs.get(tab).groupId, 77);
+  const user = h.addUserTab();
+  assert.equal((await h.send('eval', { tabId: user, js: '1', force: true })).ok, true);
+  await sleep(20);
+  assert.equal(h.tabs.get(user).groupId, -1, 'a forced user tab is never regrouped');
+});
+
+test('without chrome.tabGroups (or when grouping fails) every command still works', async () => {
+  const h = load();
+  assert.equal(h.chrome.tabGroups, undefined);
+  const r = await h.send('open', { url: 'https://example.com/' });
+  assert.equal(r.ok, true, r.error);
+  assert.equal((await h.send('click', { tabId: r.result.id, selector: 'button' })).ok, true);
+
+  const h2 = load({ tabGroups: true });
+  h2.chrome.tabs.group = async () => { throw new Error('Tabs cannot be edited right now (user may be dragging a tab).'); };
+  const r2 = await h2.send('open', { url: 'https://example.com/' });
+  assert.equal(r2.ok, true, r2.error);
+  assert.equal(h2.groups.size, 0);
+});
+
+// ---------- 0.4.0: on-page overlay ----------
+
+test('click glides the bolt cursor to the target, waits for it, ripples, then clicks', async () => {
+  const h = load({ overlayResult: { point: 300 } });
+  const tab = (await h.send('open', { url: 'https://example.com/' })).result.id;
+  const before = h.scripts.length;
+  const r = await h.send('click', { tabId: tab, selector: 'button' });
+  assert.equal(r.ok, true, r.error);
+  const ops = h.scripts.slice(before).filter((s) => s.name === 'pageOverlay').map((s) => s.args[0]);
+  assert.deepEqual(ops.map((o) => o.kind), ['point', 'click']);
+  assert.deepEqual([ops[0].x, ops[0].y], [10, 20]);
+  assert.ok(h.timers.some((t) => t.ms === 330), 'waited for the glide (300 ms + 30)');
+  assert.ok(h.dbg.commands.some((c) => c.params && c.params.type === 'mousePressed'));
+});
+
+test('type points at the field and highlights it before inserting text', async () => {
+  const h = load();
+  const tab = (await h.send('open', { url: 'https://example.com/' })).result.id;
+  const before = h.scripts.length;
+  assert.equal((await h.send('type', { tabId: tab, selector: '#q', text: 'hola' })).ok, true);
+  const names = h.scripts.slice(before).map((s) => s.name + (s.name === 'pageOverlay' ? ':' + s.args[0].kind : ''));
+  assert.deepEqual(names.slice(0, 3), ['pageOverlay:point', 'pageOverlay:type', 'pageFocus']);
+});
+
+test('open shows the overlay badge; read commands label it', async () => {
+  const h = load();
+  const tab = (await h.send('open', { url: 'https://example.com/' })).result.id;
+  await h.send('text', { tabId: tab });
+  await h.send('snapshot', { tabId: tab });
+  assert.deepEqual(h.overlayOps().map((o) => o.kind + ':' + o.label), ['show:Ready', 'show:Reading page', 'show:Scanning page']);
+});
+
+test('overlay: false (GROK_CHROME_NO_OVERLAY) injects nothing', async () => {
+  const h = load();
+  const tab = (await h.send('open', { url: 'https://example.com/', overlay: false })).result.id;
+  for (const [cmd, a] of [['click', { selector: 'button' }], ['type', { selector: '#q', text: 'x' }], ['text', {}], ['screenshot', {}]]) {
+    assert.equal((await h.send(cmd, Object.assign({ tabId: tab, overlay: false }, a))).ok, true, cmd);
+  }
+  assert.deepEqual(h.overlayOps(), []);
+});
+
+test('a page that refuses the overlay never breaks a command', async () => {
+  const h = load({ overlayThrows: true });
+  const tab = (await h.send('open', { url: 'https://example.com/' })).result.id;
+  assert.equal((await h.send('click', { tabId: tab, selector: 'button' })).ok, true);
+  assert.equal((await h.send('type', { tabId: tab, selector: '#q', text: 'x' })).ok, true);
+  assert.equal((await h.send('text', { tabId: tab })).ok, true);
+});
+
+test('screenshots hide the overlay while capturing', async () => {
+  const h = load();
+  const tab = (await h.send('open', { url: 'https://example.com/' })).result.id;
+  const before = h.scripts.length;
+  const r = await h.send('screenshot', { tabId: tab });
+  assert.equal(r.ok, true, r.error);
+  assert.deepEqual(h.scripts.slice(before).map((s) => s.args[0].kind), ['conceal', 'reveal']);
+});
+
+test('pausing removes the overlay and it fades out on its own when idle', async () => {
+  const h = load();
+  await h.send('open', { url: 'https://example.com/' });
+  const idle = h.timers.filter((t) => t.ms === 45000 && !t.cleared);
+  assert.equal(idle.length, 1);
+  await Promise.all(h.chrome.action.onClicked.fire());
+  await sleep(5);
+  assert.equal(h.overlayOps().pop().kind, 'remove');
+  assert.equal(idle[0].cleared, true);
+});
+
+test('overlay page script: isolated, hidden from assistive tech and never clickable', () => {
+  const h = load();
+  const src = h.get('pageOverlay').toString();
+  for (const s of ["'__grok_chrome_overlay__'", "'aria-hidden', 'true'", "'data-grok-chrome-overlay', '1'", "'pointer-events': 'none'", "'z-index': '2147483647'",
+    "attachShadow({ mode: 'closed' })", 'cubic-bezier(0.22, 1, 0.36, 1)', 'rgba(56,189,248,.45)', "'Grok Bot'", 'prefers-reduced-motion']) {
+    assert.ok(src.includes(s), 'pageOverlay has ' + s);
+  }
+  assert.ok(!/innerHTML/.test(src), 'no innerHTML (Trusted Types pages)');
+});
+
+test('snapshot skips the overlay; text reads body only', () => {
+  const h = load();
+  const mk = (tag, name, inOverlay) => ({
+    tagName: tag.toUpperCase(), type: '', id: '', href: '', innerText: name, nodeType: 1, parentElement: null,
+    getAttribute: () => null, getBoundingClientRect: () => ({ width: 10, height: 10, top: 0, left: 0, bottom: 10, right: 10 }),
+    closest: (s) => (inOverlay && s === '[data-grok-chrome-overlay]' ? {} : null),
+  });
+  const els = [mk('button', 'Pay', false), mk('div', 'Grok Bot', true), mk('a', 'Home', false)];
+  Object.assign(h.ctx, {
+    document: { querySelectorAll: () => els, documentElement: {}, title: 'T', body: { innerText: 'page text' } },
+    location: { href: 'https://x/' }, innerHeight: 800, innerWidth: 1200,
+    getComputedStyle: () => ({ visibility: 'visible', display: 'block', opacity: '1' }), CSS: { escape: (s) => s },
+  });
+  const snap = h.get('pageSnapshot(100)');
+  assert.deepEqual(JSON.parse(JSON.stringify(snap.elements.map((e) => e.name))), ['Pay', 'Home']);
+  assert.equal(h.get('pageText(100)').text, 'page text');
 });
