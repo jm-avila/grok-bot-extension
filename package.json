@@ -2,7 +2,7 @@
   "name": "grok-bot-extension",
   "version": "0.4.1",
   "private": true,
-  "description": "Let a local AI agent drive your everyday, signed-in Chrome.",
+  "description": "Let a local AI agent drive your everyday, signed-in Chrome or Firefox.",
   "license": "MIT",
   "type": "module",
   "repository": {
@@ -14,6 +14,7 @@
   },
   "scripts": {
     "test": "node --test test/",
-    "check": "for f in host/*.mjs cli/*.mjs tools/*.mjs extension/*.js test/*.mjs; do node --check \"$f\" || exit 1; done && bash -n install.sh uninstall.sh && node -e \"if (JSON.parse(require('fs').readFileSync('extension/manifest.json','utf8')).key) { console.error('extension/manifest.json must not contain a key'); process.exit(1) }\""
+    "check": "for f in host/*.mjs cli/*.mjs tools/*.mjs extension/*.js test/*.mjs; do node --check \"$f\" || exit 1; done && bash -n install.sh uninstall.sh && node -e \"if (JSON.parse(require('fs').readFileSync('extension/manifest.json','utf8')).key) { console.error('extension/manifest.json must not contain a key'); process.exit(1) }\" && node tools/build-firefox.mjs --print-manifest > /dev/null",
+    "build:firefox": "node tools/build-firefox.mjs --out dist/firefox --xpi dist/grok-bot-extension-firefox.xpi"
   }
 }

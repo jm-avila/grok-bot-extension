@@ -14,7 +14,10 @@ function event() {
   return { addListener: (f) => ls.add(f), removeListener: (f) => ls.delete(f), fire: (...a) => [...ls].map((f) => f(...a)), get size() { return ls.size; } };
 }
 
-function load({ session = {}, connectThrows = false, preAttached = [], tabGroups = false, overlayResult = {}, overlayThrows = false } = {}) {
+// firefox: true loads it as Firefox would: no chrome.debugger, tabs.captureTab, port.error, and a permissions API
+// (hostAccess: whether "<all_urls>" is granted).
+// grant: what the permission prompt answers.
+function load({ session = {}, connectThrows = false, preAttached = [], tabGroups = false, overlayResult = {}, overlayThrows = false, firefox = false, hostAccess = true, grant = true } = {}) {
   const posted = [];
   const waiters = [];
   const makePort = () => ({
@@ -30,7 +33,8 @@ function load({ session = {}, connectThrows = false, preAttached = [], tabGroups
   const hooks = { page: {}, overlayGate: null };
   const badge = {};
   const timers = [];
-  const scripts = []; // { name, args } of every chrome.scripting.executeScript call
+  const scripts = []; // { name, args, world } of every chrome.scripting.executeScript call
+  const captures = []; // Firefox tabs.captureTab calls
   const groups = new Map(); // fake tab groups: id -> { id, windowId, title, color, collapsed }
   let nextGroup = 500;
   const chrome = {
@@ -90,20 +94,46 @@ function load({ session = {}, connectThrows = false, preAttached = [], tabGroups
       async update(id, p) { const x = groups.get(id); if (!x) throw new Error('No group with id: ' + id); Object.assign(x, p); return Object.assign({}, x); },
     } : undefined,
     scripting: {
-      async executeScript({ func, args }) {
-        scripts.push({ name: func.name, args: JSON.parse(JSON.stringify(args || [])) });
+      async executeScript({ func, args, world }) {
+        scripts.push({ name: func.name, args: JSON.parse(JSON.stringify(args || [])), world });
         if (func.name === 'pageOverlay') {
           if (hooks.overlayGate) await hooks.overlayGate;
           if (overlayThrows) throw new Error('Cannot access contents of the page.');
           return [{ result: overlayResult[args[0].kind] }];
         }
         if (func.name in hooks.page) { const v = hooks.page[func.name]; return [{ result: typeof v === 'function' ? v(...args) : v }]; }
-        const r = { pageCenter: { x: 10, y: 20, ok: true, tag: 'button' }, pageText: { text: 'hi', title: 'T', url: 'u' }, pageFocus: true, pageClear: true, pageDomClick: true }[func.name];
+        const r = {
+          pageCenter: { x: 10, y: 20, ok: true, tag: 'button' }, pageText: { text: 'hi', title: 'T', url: 'u' }, pageFocus: true, pageClear: true, pageDomClick: true,
+          pageSynthClick: true, pageInsertText: true, pagePress: { action: 'none' }, pageEval: { value: 42 }, pageSetValue: true,
+        }[func.name];
         return [{ result: r }];
       },
     },
     windows: { async update() {} },
   };
+  if (firefox) {
+    delete chrome.debugger;
+    chrome.tabs.captureTab = async (tabId, opts) => {
+      captures.push({ tabId, opts });
+      if (dbg.failShot) throw new Error('Unable to capture tab');
+      return 'data:image/png;base64,iVBORw0';
+    };
+  }
+  if (firefox || !hostAccess) {
+    const granted = { all: hostAccess };
+    chrome.permissions = {
+      granted, requests: 0,
+      async contains(p) { return p.origins[0] === '<all_urls>' && granted.all; },
+      async request() {
+        chrome.permissions.requests++;
+        if (!grant) return false;
+        granted.all = true;
+        chrome.permissions.onAdded.fire({ origins: ['<all_urls>'] });
+        return true;
+      },
+      onAdded: event(), onRemoved: event(),
+    };
+  }
   if (tabGroups) {
     // Like Chrome: grouping is async, and a new group starts untitled and grey.
     chrome.tabs.group = async ({ groupId, tabIds, createProperties }) => {
@@ -124,7 +154,7 @@ function load({ session = {}, connectThrows = false, preAttached = [], tabGroups
   }
   const quiet = { log() {}, warn() {}, error() {}, info() {} };
   const ctx = vm.createContext({
-    chrome, navigator: { userAgent: 'FakeChrome/1.0' }, console: quiet,
+    chrome, navigator: { userAgent: firefox ? 'Mozilla/5.0 Firefox/146.0' : 'FakeChrome/1.0' }, console: quiet,
     // Short timers (the overlay's glide wait) really run, right away; long ones are only recorded.
     setTimeout: (fn, ms) => {
       const t = { fn, ms };
@@ -137,7 +167,7 @@ function load({ session = {}, connectThrows = false, preAttached = [], tabGroups
   vm.runInContext(SRC, ctx, { filename: 'background.js' });
   let n = 0;
   const h = {
-    chrome, ctx, posted, ports, tabs, dbg, badge, timers, scripts, groups, hooks,
+    chrome, ctx, posted, ports, tabs, dbg, badge, timers, scripts, groups, hooks, captures,
     overlayOps: () => scripts.filter((s) => s.name === 'pageOverlay').map((s) => s.args[0]),
     port: () => ports[ports.length - 1],
     get: (expr) => vm.runInContext(expr, ctx),
@@ -934,4 +964,322 @@ test('overlay page: fades out on remove, and removes itself if the extension nev
   page.animations.at(-1).finish();
   await sleep(0);
   assert.equal(page.html.children.length, 0);
+});
+
+// ---------- Firefox ('dom' engine: no chrome.debugger) ----------
+
+const plain = (v) => JSON.parse(JSON.stringify(v));
+
+test('Firefox: loads without the debugger API, says hello and reports the dom engine', async () => {
+  const h = load({ firefox: true });
+  await h.ready();
+  await sleep(5);
+  assert.match(h.posted.find((m) => m.type === 'hello').browser, /Firefox/);
+  assert.equal(h.badge.text, 'ON');
+  const ping = (await h.send('ping')).result;
+  assert.deepEqual([ping.engine, ping.hostAccess, plain(ping.attachedTabs)], ['dom', true, []]);
+  assert.equal((await load().send('ping')).result.engine, 'cdp', 'Chrome keeps the debugger engine');
+});
+
+test('Firefox: click, type, press, eval and screenshot run through scripting and captureTab', async () => {
+  const h = load({ firefox: true });
+  const tab = (await h.send('open', { url: 'https://example.com/' })).result.id;
+  const names = () => h.scripts.filter((s) => s.name !== 'pageOverlay');
+
+  const c = await h.send('click', { tabId: tab, selector: '#buy' });
+  assert.equal(c.ok, true, c.error);
+  assert.deepEqual(plain(c.result), { method: 'dom', x: 10, y: 20, tag: 'button', covered: false });
+  assert.deepEqual(names().at(-1), { name: 'pageSynthClick', args: ['#buy', 10, 20], world: undefined });
+
+  const t = await h.send('type', { tabId: tab, selector: '#q', text: 'héllo' });
+  assert.equal(t.ok, true, t.error);
+  assert.deepEqual([t.result.method, t.result.chars], ['dom', 5]);
+  assert.deepEqual(names().slice(-2).map((s) => s.name), ['pageFocus', 'pageInsertText']);
+  // execCommand refused (e.g. a <select>): the value setter takes over.
+  h.hooks.page.pageInsertText = false;
+  assert.equal((await h.send('type', { tabId: tab, selector: '#q', text: 'x' })).ok, true);
+  assert.deepEqual(names().slice(-2).map((s) => s.name), ['pageInsertText', 'pageSetValue']);
+  h.hooks.page.pageInsertText = null;
+  assert.match((await h.send('type', { tabId: tab, selector: '#gone', text: 'x' })).error, /no element matches #gone/);
+
+  h.hooks.page.pagePress = { action: 'selectAll' };
+  const p = await h.send('press', { tabId: tab, key: 'Control+a' });
+  assert.deepEqual(plain(p.result), { pressed: 'Control+a', method: 'dom', action: 'selectAll' });
+  assert.deepEqual(names().at(-1).args[0], { key: 'a', code: 'KeyA', vk: 65, modifiers: 2 });
+
+  const e = await h.send('eval', { tabId: tab, js: '6 * 7' });
+  assert.equal(e.result, 42);
+  assert.deepEqual(names().at(-1), { name: 'pageEval', args: ['6 * 7'], world: 'MAIN' });
+
+  const before = h.scripts.length;
+  const s = await h.send('screenshot', { tabId: tab });
+  assert.equal(s.ok, true, s.error);
+  assert.equal(s.result.data, 'iVBORw0');
+  assert.deepEqual(plain(h.captures), [{ tabId: tab, opts: { format: 'png' } }]);
+  assert.deepEqual(h.scripts.slice(before).map((x) => x.args[0].kind), ['conceal', 'reveal'], 'overlay kept out of the shot');
+
+  assert.equal(h.dbg.commands.length + h.dbg.attachCalls, 0, 'never touched a debugger');
+  assert.deepEqual([(await h.send('text', { tabId: tab })).ok, (await h.send('snapshot', { tabId: tab })).ok, (await h.send('close', { tabId: tab })).ok], [true, true, true]);
+});
+
+test('Firefox: agent-only tabs and pause still apply; the pause message names only the toolbar button', async () => {
+  const h = load({ firefox: true });
+  const user = h.addUserTab();
+  assert.match((await h.send('eval', { tabId: user, js: '1' })).error, /not opened by the agent/);
+  assert.equal(h.scripts.filter((s) => s.name === 'pageEval').length, 0);
+  await Promise.all(h.chrome.action.onClicked.fire());
+  const r = await h.send('eval', { tabId: user, js: '1', force: true });
+  assert.match(r.error, /paused by the user \(the toolbar button\)/);
+  assert.doesNotMatch(r.error, /debugging bar/);
+});
+
+test('Firefox: eval reports page exceptions, and explains a CSP that forbids eval', async () => {
+  const h = load({ firefox: true });
+  const tab = (await h.send('open', { url: 'https://example.com/' })).result.id;
+  h.hooks.page.pageEval = { error: 'ReferenceError: nope is not defined' };
+  assert.equal((await h.send('eval', { tabId: tab, js: 'nope' })).error, 'ReferenceError: nope is not defined');
+  h.hooks.page.pageEval = { error: 'EvalError: call to eval() blocked by CSP' };
+  assert.match((await h.send('eval', { tabId: tab, js: '1' })).error, /blocked by CSP .*Content-Security-Policy forbids eval/);
+  h.hooks.page.pageEval = { value: null };
+  assert.equal((await h.send('eval', { tabId: tab, js: 'null' })).result, null);
+});
+
+test('Firefox: a failing capture still reveals the overlay; without captureTab only the selected tab is captured', async () => {
+  const h = load({ firefox: true });
+  const tab = (await h.send('open', { url: 'https://example.com/' })).result.id;
+  h.dbg.failShot = true;
+  const before = h.scripts.length;
+  assert.match((await h.send('screenshot', { tabId: tab })).error, /Unable to capture tab/);
+  assert.deepEqual(h.scripts.slice(before).map((x) => x.args[0].kind), ['conceal', 'reveal']);
+
+  delete h.chrome.tabs.captureTab;
+  const visible = [];
+  h.chrome.tabs.captureVisibleTab = async (windowId, opts) => { visible.push([windowId, opts.format]); return 'data:image/png;base64,QUJD'; };
+  assert.match((await h.send('screenshot', { tabId: tab })).error, /selected tab .*run activate first/);
+  h.tabs.get(tab).active = true;
+  assert.equal((await h.send('screenshot', { tabId: tab })).result.data, 'QUJD');
+  assert.deepEqual(visible, [[1, 'png']]);
+});
+
+test('Firefox: the native host error comes from port.error', async () => {
+  const h = load({ firefox: true });
+  await h.ready();
+  const p = h.port();
+  p.error = { message: 'No such native application com.grok.chrome_bridge' };
+  p.onDisconnect.fire(p);
+  assert.equal(h.badge.text, '!');
+  assert.match(h.badge.title, /No such native application/);
+});
+
+test('Firefox: without website access the badge says so, errors explain it, and the toolbar button asks for it', async () => {
+  const h = load({ firefox: true, hostAccess: false });
+  await h.ready();
+  await sleep(5);
+  assert.equal(h.badge.text, '!');
+  assert.match(h.badge.title, /needs access to websites.*Click to allow/);
+  assert.equal((await h.send('ping')).result.hostAccess, false);
+  const tab = (await h.send('open', { url: 'https://example.com/' })).result.id;
+  h.hooks.page.pageText = () => { throw new Error('Missing host permission for the tab'); };
+  assert.match((await h.send('text', { tabId: tab })).error, /Missing host permission.*no access to websites: ask the user to click its toolbar button/);
+
+  await Promise.all(h.chrome.action.onClicked.fire()); // asks, does not pause
+  await sleep(5);
+  assert.equal(h.chrome.permissions.requests, 1);
+  assert.equal(h.chrome.storage.session.data.paused, false, 'not paused');
+  assert.equal(h.badge.text, 'ON');
+  await Promise.all(h.chrome.action.onClicked.fire()); // now it pauses as usual
+  assert.equal(h.chrome.storage.session.data.paused, true);
+
+  // Revoked later in about:addons.
+  h.chrome.permissions.granted.all = false;
+  await Promise.all(h.chrome.permissions.onRemoved.fire({ origins: ['<all_urls>'] }));
+  assert.equal((await h.send('ping')).result.hostAccess, false);
+});
+
+test('a dismissed permission prompt never takes the pause button away; Chrome never prompts', async () => {
+  const h = load({ firefox: true, hostAccess: false, grant: false });
+  await h.ready();
+  await sleep(5);
+  await Promise.all(h.chrome.action.onClicked.fire()); // asks once; the user says no
+  assert.equal(h.chrome.permissions.requests, 1);
+  assert.equal(h.badge.text, '!');
+  await Promise.all(h.chrome.action.onClicked.fire()); // the next click pauses
+  assert.equal(h.chrome.permissions.requests, 1);
+  assert.equal(h.chrome.storage.session.data.paused, true);
+  assert.equal(h.badge.text, 'OFF');
+
+  const c = load({ hostAccess: false }); // Chrome with site access set to "On click"
+  await c.ready();
+  await sleep(5);
+  assert.equal(c.badge.text, '!', 'the badge still says it lacks access');
+  await Promise.all(c.chrome.action.onClicked.fire());
+  assert.equal(c.chrome.permissions.requests, 0);
+  assert.equal(c.chrome.storage.session.data.paused, true, 'the button pauses as before');
+});
+
+test("Firefox: open waits for the page, not the initial about:blank that is already 'complete'", async () => {
+  const h = load({ firefox: true });
+  let id;
+  h.chrome.tabs.create = async ({ url }) => {
+    id = h.addUserTab('about:blank');
+    Object.assign(h.tabs.get(id), { active: false, wanted: url });
+    return h.chrome.tabs.get(id);
+  };
+  let done = false;
+  const p = h.send('open', { url: 'https://example.com/' }).then((r) => { done = true; return r; });
+  await sleep(20);
+  assert.equal(done, false, 'about:blank is not the page');
+  Object.assign(h.tabs.get(id), { url: 'https://example.com/', status: 'complete' });
+  h.chrome.tabs.onUpdated.fire(id, { status: 'loading' });
+  h.chrome.tabs.onUpdated.fire(id, { status: 'complete' });
+  const r = await p;
+  assert.equal(r.ok, true, r.error);
+  assert.equal(r.result.url, 'https://example.com/');
+  assert.equal(r.result.timedOut, undefined);
+});
+
+// ---------- Firefox page functions, against small fake DOMs ----------
+
+// Elements record the events they get; dispatchEvent returns false for types listed in el.cancel.
+function fakeDom(h) {
+  const calls = { exec: [], scroll: [] };
+  const doc = {
+    activeElement: null, body: null, documentElement: { scrollHeight: 5000 }, sel: {}, focusables: [],
+    querySelector: (s) => doc.sel[s] || null,
+    querySelectorAll: () => doc.focusables,
+    execCommand: (cmd, ui, v) => { calls.exec.push(v === undefined ? [cmd] : [cmd, v]); return doc.execResult !== false; },
+  };
+  const el = (tag, props = {}) => {
+    const e = Object.assign({
+      tagName: tag.toUpperCase(), attrs: {}, events: [], cancel: [], clicked: 0, focused: 0, tabIndex: 0, disabled: false, isContentEditable: false,
+      getAttribute(k) { return k in this.attrs ? this.attrs[k] : null; },
+      dispatchEvent(ev) { this.events.push(ev.type); this.lastInit = ev; return !this.cancel.includes(ev.type); },
+      click() { this.clicked++; }, focus() { this.focused++; doc.activeElement = this; },
+      contains(n) { return n === this; }, closest() { return this.focusable ? this : null; }, getClientRects() { return [{}]; },
+      select() { this.selected = true; },
+    }, props);
+    return e;
+  };
+  class Ev { constructor(type, init) { Object.assign(this, init); this.type = type; } }
+  doc.body = el('body');
+  Object.assign(h.ctx, {
+    document: doc, window: h.ctx, innerHeight: 800, scrollX: 0,
+    KeyboardEvent: Ev, MouseEvent: Ev, PointerEvent: Ev,
+    scrollBy: (x, y) => calls.scroll.push(['by', x, y]), scrollTo: (x, y) => calls.scroll.push(['to', x, y]),
+  });
+  return { doc, el, calls, press: (spec) => plain(h.get('pagePress')(h.get('parseKey')(spec))) };
+}
+
+test('Firefox page: pagePress types characters, edits, submits, moves focus and scrolls', () => {
+  const h = load({ firefox: true });
+  const { doc, el, calls, press } = fakeDom(h);
+  const submit = el('button', { type: 'submit' });
+  // type="FOO" is still a text field: the browser normalizes el.type to 'text'.
+  const input = el('input', { type: 'text', attrs: { type: 'FOO' } });
+  const form = { elements: [input, submit], requestSubmit() { this.requested = true; } };
+  input.form = form;
+  doc.activeElement = input;
+
+  assert.deepEqual(press('x'), { action: 'insertText' });
+  assert.deepEqual(input.events, ['keydown', 'keypress', 'keyup']);
+  assert.equal(input.lastInit.key, 'x');
+  assert.equal(input.lastInit.keyCode, 88);
+  assert.deepEqual(calls.exec.pop(), ['insertText', 'x']);
+  assert.deepEqual(press('Backspace'), { action: 'delete' });
+  assert.deepEqual(calls.exec.pop(), ['delete']);
+  assert.deepEqual(press('Control+a'), { action: 'selectAll' });
+  assert.equal(input.selected, true);
+  assert.equal(input.lastInit.ctrlKey, true);
+  assert.deepEqual(press('Enter'), { action: 'submit' });
+  assert.equal(submit.clicked, 1, 'implicit submission clicks the default button');
+  submit.disabled = true;
+  assert.deepEqual(press('Enter'), { action: 'none' }, 'a disabled default button blocks submission');
+  assert.equal(submit.clicked, 1);
+  form.elements = [input];
+  press('Enter');
+  assert.equal(form.requested, true, 'no submit button: requestSubmit');
+  const checkbox = el('input', { type: 'checkbox' });
+  doc.activeElement = checkbox;
+  const before = calls.exec.length;
+  assert.deepEqual(press('x'), { action: 'none' }, 'not a text field');
+  assert.equal(calls.exec.length, before);
+  doc.activeElement = input;
+
+  // The page handled keydown itself (preventDefault): no default action.
+  input.cancel = ['keydown'];
+  const n = calls.exec.length;
+  assert.deepEqual(press('y'), { action: 'none' });
+  assert.equal(calls.exec.length, n);
+  input.cancel = [];
+
+  const ta = el('textarea');
+  doc.activeElement = ta;
+  assert.deepEqual(press('Enter'), { action: 'newline' });
+  assert.deepEqual(calls.exec.pop(), ['insertText', '\n']);
+
+  const a = el('a'), b = el('button'), hiddenBtn = el('button', { getClientRects: () => [] });
+  doc.focusables = [a, hiddenBtn, b];
+  doc.activeElement = a;
+  assert.deepEqual(press('Tab'), { action: 'focus' });
+  assert.equal(doc.activeElement, b, 'skips invisible elements');
+  assert.deepEqual(press('Shift+Tab'), { action: 'focus' });
+  assert.equal(doc.activeElement, a);
+  assert.deepEqual(press('Enter'), { action: 'click' });
+  assert.equal(a.clicked, 1);
+  doc.activeElement = b;
+  assert.deepEqual(press('Space'), { action: 'click' });
+
+  doc.activeElement = null; // nothing focused: the body gets the keys, the page scrolls
+  assert.deepEqual(press('ArrowDown'), { action: 'scroll' });
+  assert.deepEqual(press('End'), { action: 'scroll' });
+  assert.deepEqual(calls.scroll, [['by', 0, 40], ['to', 0, 5000]]);
+  assert.deepEqual(press('Escape'), { action: 'none' });
+  assert.deepEqual(doc.body.events.slice(-2), ['keydown', 'keyup']);
+});
+
+test('Firefox page: pageInsertText inserts at the focused field only, and reports a refusal', () => {
+  const h = load({ firefox: true });
+  const { doc, el, calls } = fakeDom(h);
+  const q = el('input', { type: 'text' });
+  doc.sel['#q'] = q;
+  const ins = (s, t) => h.get('pageInsertText')(s, t);
+  assert.equal(ins('#missing', 'x'), null);
+  assert.equal(ins('#q', 'x'), false, 'not focused: nothing inserted');
+  doc.activeElement = q;
+  assert.equal(ins('#q', 'hi'), true);
+  assert.deepEqual(calls.exec, [['insertText', 'hi']]);
+  doc.execResult = false;
+  assert.equal(ins('#q', 'hi'), false);
+});
+
+test('Firefox page: pageSynthClick sends the pointer and mouse sequence, focuses, then clicks', () => {
+  const h = load({ firefox: true });
+  const { doc, el } = fakeDom(h);
+  const btn = el('button', { focusable: true });
+  doc.sel['#b'] = btn;
+  assert.equal(h.get('pageSynthClick')('#missing', 1, 2), false);
+  assert.equal(h.get('pageSynthClick')('#b', 30, 40), true);
+  assert.deepEqual(btn.events, ['pointerover', 'mouseover', 'pointermove', 'mousemove', 'pointerdown', 'mousedown', 'pointerup', 'mouseup']);
+  assert.deepEqual([btn.lastInit.clientX, btn.lastInit.clientY, btn.lastInit.bubbles], [30, 40, true]);
+  assert.deepEqual([btn.focused, btn.clicked], [1, 1]);
+  // A page that cancels mousedown keeps focus where it was, but the click still happens.
+  const other = el('button', { focusable: true, cancel: ['mousedown'] });
+  doc.sel['#o'] = other;
+  h.get('pageSynthClick')('#o', 1, 1);
+  assert.deepEqual([other.focused, other.clicked], [0, 1]);
+});
+
+test('Firefox page: pageEval returns values like Runtime.evaluate with returnByValue', async () => {
+  const h = load({ firefox: true });
+  const ev = async (js) => plain(await h.get('pageEval')(js));
+  assert.deepEqual(await ev('6 * 7'), { value: 42 });
+  assert.deepEqual(await ev('({ a: [1, "b"] })'), { value: { a: [1, 'b'] } });
+  assert.deepEqual(await ev('Promise.resolve("later")'), { value: 'later' });
+  assert.deepEqual(await ev('var x = 1; x + 1'), { value: 2 }, 'completion value of a script');
+  assert.deepEqual(await ev('undefined'), { value: 'undefined' });
+  assert.deepEqual(await ev('NaN'), { value: 'NaN' });
+  assert.deepEqual(await ev('const o = {}; o.o = o; o'), { value: '[object Object]' });
+  assert.deepEqual(await ev('throw new TypeError("boom")'), { error: 'TypeError: boom' });
+  assert.deepEqual(await ev('Promise.reject(new Error("late"))'), { error: 'Error: late' });
+  assert.deepEqual(await ev('throw "str"'), { error: 'str' });
 });

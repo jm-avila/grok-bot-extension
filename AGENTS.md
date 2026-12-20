@@ -46,6 +46,20 @@ Chrome won't let a script install an unpacked extension. Send the user this mess
 
 Tip for macOS: in the file picker, **Cmd+Shift+G** lets you paste the path. Folders that start with a dot, like `~/.grok-chrome`, are hidden; **Cmd+Shift+.** shows them. If that's a hassle, reinstall with `--extension-dir` set to a new visible folder.
 
+### 3b. Firefox instead of (or as well as) Chrome
+
+If the user wants Firefox (140+), add `--firefox` to the install command in step 2. The output then also has `FIREFOX_EXTENSION_DIR=...` and `FIREFOX_EXTENSION_ID=...` (just before the last two lines). Send the user:
+
+> One step for you in Firefox:
+> 1. Open **about:debugging#/runtime/this-firefox**.
+> 2. Click **Load Temporary Add-on…** and choose `<FIREFOX_EXTENSION_DIR>/manifest.json`
+>    (Already loaded? Click its **Reload** button instead.)
+> 3. Check that it shows the Extension ID `<FIREFOX_EXTENSION_ID>`.
+>
+> Firefox removes temporary add-ons when it quits; the README's "Firefox" section shows how to keep it installed. To pause me, click the extension's toolbar button (badge `OFF`); Firefox has no debugging bar.
+
+Firefox differences that matter to you: clicks and key presses are synthetic DOM events (some sites ignore them), and `eval` fails on pages whose Content-Security-Policy forbids eval. `status` shows `engine: dom`. Only one browser serves the socket at a time; the other shows `IDLE`.
+
 ## 4. Verify and smoke test (one command, read-only)
 
 This opens example.com in a new background tab, reads it, takes a screenshot and closes **only that tab**:
@@ -102,12 +116,13 @@ JS
 
 See the [troubleshooting table in README.md](README.md#troubleshooting). The most common cases:
 
-- `not connected`: the extension is disabled or Chrome is closed. Ask the user to enable it or click **reload** in chrome://extensions.
+- `not connected`: the extension is disabled or Chrome is closed. Ask the user to enable it or click **reload** in chrome://extensions (Firefox: about:debugging; temporary add-ons are gone after a Firefox restart).
+- Firefox: "has no access to websites" warning: ask the user to click the toolbar button and allow access.
 - Badge `!` or "Specified native messaging host not found": re-run install.sh, then reload the extension.
 - `warning: extension protocol ... != host protocol ...`: ask the user to click the extension's reload icon.
 - `open`/`goto` warn "still loading": the page took over 30 s. The tab exists; carry on or check with `text`.
 
-Logs: `~/.grok-chrome/host.log`, and the extension's service worker console (chrome://extensions → Grok Bot Extension → "service worker").
+Logs: `~/.grok-chrome/host.log`, and the extension's service worker console (chrome://extensions → Grok Bot Extension → "service worker"; Firefox: about:debugging → Inspect).
 
 ## 8. Optional: install the skill
 
@@ -115,4 +130,4 @@ Copy `skills/grok-chrome/SKILL.md` into your skills directory so future sessions
 
 ## Uninstall
 
-`~/grok-bot-extension/uninstall.sh` (add `--purge` to also delete the key and screenshots), then ask the user to remove Grok Bot Extension in chrome://extensions.
+`~/grok-bot-extension/uninstall.sh` (add `--purge` to also delete the key and screenshots), then ask the user to remove Grok Bot Extension in chrome://extensions (Firefox: about:addons).

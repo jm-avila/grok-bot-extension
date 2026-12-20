@@ -4,10 +4,10 @@
 #   ./uninstall.sh                 # keep key.pem (same extension ID on reinstall) and shots/
 #   ./uninstall.sh --purge         # also delete the key and screenshots, then the prefix if it is empty
 #   ./uninstall.sh --prefix DIR    # non-default install location (same as GROK_CHROME_HOME=DIR)
-#   ./uninstall.sh --nm-dir DIR    # look for the host manifest only in DIR (repeatable; default: all known browsers)
+#   ./uninstall.sh --nm-dir DIR    # look for the host manifest only in DIR (repeatable; default: all known browsers + Firefox)
 #   ./uninstall.sh --link DIR      # remove the grok-chrome symlink from DIR (also read from the install marker)
 # Deletes only files the installer created, and only in a directory with the install marker.
-# Remove the extension itself in chrome://extensions (a script can't).
+# Remove the extension itself in chrome://extensions or Firefox's about:addons (a script can't).
 set -euo pipefail
 
 HOST_NAME=com.grok.chrome_bridge
@@ -95,9 +95,10 @@ done
 if [ -z "$NM_LIST" ]; then
   case "$(uname -s)" in
     Darwin) B="$HOME/Library/Application Support"
-            for d in "Google/Chrome" "Google/Chrome Beta" "Google/Chrome Dev" "Google/Chrome Canary" "Chromium" "BraveSoftware/Brave-Browser" "Microsoft Edge" "Vivaldi"; do NM_LIST="$NM_LIST$B/$d/NativeMessagingHosts"$'\n'; done ;;
+            for d in "Google/Chrome" "Google/Chrome Beta" "Google/Chrome Dev" "Google/Chrome Canary" "Chromium" "BraveSoftware/Brave-Browser" "Microsoft Edge" "Vivaldi" "Mozilla"; do NM_LIST="$NM_LIST$B/$d/NativeMessagingHosts"$'\n'; done ;;
     Linux)  B="${XDG_CONFIG_HOME:-$HOME/.config}"
-            for d in "google-chrome" "google-chrome-beta" "google-chrome-unstable" "chromium" "BraveSoftware/Brave-Browser" "microsoft-edge" "vivaldi"; do NM_LIST="$NM_LIST$B/$d/NativeMessagingHosts"$'\n'; done ;;
+            for d in "google-chrome" "google-chrome-beta" "google-chrome-unstable" "chromium" "BraveSoftware/Brave-Browser" "microsoft-edge" "vivaldi"; do NM_LIST="$NM_LIST$B/$d/NativeMessagingHosts"$'\n'; done
+            NM_LIST="$NM_LIST$HOME/.mozilla/native-messaging-hosts"$'\n' ;;
   esac
 fi
 while IFS= read -r d; do
@@ -147,6 +148,9 @@ remove_ext() {
 EXT_DIR="$(marker_get extension_dir)"
 remove_ext "$PREFIX/extension"
 if [ -n "$EXT_DIR" ] && [ "$EXT_DIR" != "$PREFIX/extension" ]; then remove_ext "$EXT_DIR"; fi
+FX_DIR="$(marker_get firefox_extension_dir)"
+remove_ext "$PREFIX/firefox-extension"
+if [ -n "$FX_DIR" ] && [ "$FX_DIR" != "$PREFIX/firefox-extension" ]; then remove_ext "$FX_DIR"; fi
 
 # ---------- runtime ----------
 rm -f "$PREFIX/host/host.mjs" "$PREFIX/host/protocol.mjs" "$PREFIX/host/host.sh" \
@@ -166,4 +170,4 @@ if [ "$PURGE" = 1 ]; then
 else
   echo "removed runtime from $PREFIX (kept key.pem, shots/ and the install marker; --purge deletes them)"
 fi
-echo "Now remove (or disable) Grok Bot Extension in chrome://extensions."
+echo "Now remove (or disable) Grok Bot Extension in chrome://extensions (Firefox: about:addons)."

@@ -25,6 +25,13 @@ export function getEnv(env, name) {
   return (LEGACY_ENV[name] && env[LEGACY_ENV[name]]) || undefined;
 }
 
+// Who started the host, from its arguments. Chrome passes the caller's origin (chrome-extension://ID/);
+// Firefox passes the path of the host manifest, then the add-on ID.
+export function callerOf(args) {
+  if (args.length >= 2 && !/^chrome-extension:\/\//.test(args[0])) return args[1];
+  return args[0] || '?';
+}
+
 // Home dir: GROK_CHROME_HOME, else ~/.grok-chrome.
 export function resolveHome(env = process.env) {
   return getEnv(env, 'GROK_CHROME_HOME') || path.join(os.homedir(), '.grok-chrome');
