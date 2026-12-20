@@ -16,10 +16,10 @@ export const USAGE = [
   '  close <tabId>                    close a tab',
   '  text <tabId>                     page innerText (~15k chars max)',
   '  snapshot <tabId>                 interactive elements with selectors',
-  '  click <tabId> <selector>         click (CDP mouse, falls back to el.click())',
+  '  click <tabId> <selector>         click (Chrome: CDP mouse, falls back to el.click(); Firefox: DOM events)',
   '  type [--clear] <tabId> <selector> <text|->   focus + insert text (- reads stdin; --clear empties the field first)',
   '  press <tabId> <key>              Enter, Tab, Escape, Backspace, Arrow*, a char; modifiers: Control+a, Shift+Tab, Meta+Enter',
-  '  eval <tabId> <js|->              Runtime.evaluate, awaits promises (- reads the script from stdin)',
+  '  eval <tabId> <js|->              evaluate in the page, awaits promises (- reads the script from stdin)',
   '  screenshot <tabId> [path]        save PNG (mode 600; works on background tabs)',
   'flags: --force (or GROK_CHROME_FORCE=1) acts on a tab the agent did not open. Only with the user\'s permission.',
   '       --  ends flag parsing.',
@@ -82,7 +82,9 @@ export function parseArgs(argv, { env = {}, readStdin = () => fs.readFileSync(0,
 export function notConnected(home, sock) {
   return 'Grok Bot Extension is not connected (no socket at ' + sock + ').\n' +
     'Enable or reload "Grok Bot Extension" in chrome://extensions (Developer mode -> Load unpacked -> ' +
-    path.join(home, 'extension') + ' or your --extension-dir).';
+    path.join(home, 'extension') + ' or your --extension-dir).\n' +
+    'Firefox: about:debugging -> This Firefox -> Load Temporary Add-on -> ' + path.join(home, 'firefox-extension', 'manifest.json') +
+    ' (or your --firefox-extension-dir).';
 }
 
 // One request over the socket. Rejects on: no socket, connection close without a reply, bad reply, timeout.
@@ -143,11 +145,16 @@ export async function main(argv = process.argv.slice(2), env = process.env) {
       console.log('socket: up (' + SOCK + ', host pid ' + h.pid + ', since ' + h.startedAt + ', protocol ' + (h.protocol || 1) + ')');
       if (!x.connected) { console.log('extension: NOT responding (' + x.error + ')'); process.exit(2); }
       console.log('extension: connected (Grok Bot Extension v' + x.version + ', protocol ' + (x.protocol || 1) +
-        ', debugger attached to ' + (x.attachedTabs || []).length + ' tab(s), agent tabs: ' + (x.agentTabs ? x.agentTabs.length : '?') + ')');
+        (x.engine === 'dom' ? ', engine: dom (no debugger API)' : ', debugger attached to ' + (x.attachedTabs || []).length + ' tab(s)') +
+        ', agent tabs: ' + (x.agentTabs ? x.agentTabs.length : '?') + ')');
       if (x.browser) console.log('browser: ' + x.browser);
+      if (x.hostAccess === false) {
+        process.stderr.write('warning: the extension has no access to websites, so it cannot read or drive tabs. Ask the user to click its ' +
+          'toolbar button and allow it (Firefox: about:addons -> Grok Bot Extension -> Permissions).\n');
+      }
       if ((x.protocol || 1) !== (h.protocol || PROTOCOL)) {
         process.stderr.write('warning: extension protocol ' + (x.protocol || 1) + ' != host protocol ' + (h.protocol || PROTOCOL) +
-          '. Reload the extension in chrome://extensions after updating.\n');
+          '. Reload the extension (chrome://extensions, or about:debugging in Firefox) after updating.\n');
       }
       if (x.paused) {
         console.log('state: PAUSED by the user. Ask them to click the Grok Bot Extension toolbar button to resume.');

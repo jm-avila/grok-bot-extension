@@ -1,5 +1,15 @@
 # Changelog
 
+## Unreleased
+
+Firefox support: the same extension, CLI and native host now work in Firefox 140+.
+
+- New `tools/build-firefox.mjs` builds the Firefox add-on from `extension/` (same `background.js` and icons) with a manifest derived from `extension/manifest.json`: MV3 with `background.scripts`, add-on ID `grok-bot-extension@grok-chrome.local`, no `debugger` permission. `npm run build:firefox` also writes an `.xpi`.
+- `install.sh --firefox` (or `--firefox-extension-dir DIR`, `--firefox-nm-dir DIR`) builds the add-on folder and registers the native host with Firefox (`allowed_extensions`). Once enabled it stays enabled on re-runs. `uninstall.sh` removes both.
+- background.js picks its engine at startup: `cdp` (chrome.debugger) where the debugger API exists, `dom` otherwise: synthetic click and key events with the usual default actions, `execCommand('insertText')`, eval in the page's MAIN world, `tabs.captureTab`. Chrome behaviour is unchanged.
+- `status` shows the engine, and warns when the browser withholds access to websites; the toolbar button then asks for it.
+- The host logs the Firefox add-on ID as the caller. Overlay animations that can't run no longer leave elements behind.
+
 ## 0.4.1
 
 - New icon and on-page cursor: **Stealth Dart**, a white-and-slate pointer with a cyan core, on the same dark rounded tile. The extension icons (16, 32, 48, 128 px) and the README image use it, and so do the on-page cursor and the badge in the "Grok Bot" status pill. The dart's nose tip sits exactly on the click point.

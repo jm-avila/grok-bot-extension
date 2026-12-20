@@ -8,7 +8,10 @@
 #   ./install.sh --link DIR            # also symlink grok-chrome into DIR (e.g. ~/.local/bin)
 #   ./install.sh --node /path/to/node  # use this node binary (absolute path, 18+)
 #   ./install.sh --migrate-from DIR    # move a previous install from DIR into PREFIX (found automatically by default)
-# A previous install is moved into PREFIX automatically, with the same key and extension ID.
+#   ./install.sh --firefox             # also set up Firefox: add-on folder (PREFIX/firefox-extension) + Firefox host manifest
+#   ./install.sh --firefox-extension-dir DIR   # put the Firefox add-on in DIR (new or empty); implies --firefox
+#   ./install.sh --firefox-nm-dir DIR  # write the Firefox host manifest only to DIR (repeatable); implies --firefox
+# Firefox stays set up on re-runs once enabled. A previous install is moved into PREFIX automatically, with the same key and extension ID.
 # Safety: refuses /, $HOME, shallow paths, the source checkout, and non-empty directories that are not an install.
 set -euo pipefail
 
@@ -34,8 +37,11 @@ NM_LIST=""
 LINK_DIR=""
 MIGRATE_FROM=""
 NODE_BIN="${NODE:-}"
+FIREFOX=0
+FX_DIR=""
+FX_NM_LIST=""
 
-usage() { sed -n '2,12p' "$0" | sed 's/^# \{0,1\}//'; }
+usage() { sed -n '2,15p' "$0" | sed 's/^# \{0,1\}//'; }
 die() { echo "error: $*" >&2; exit 1; }
 need_val() { [ $# -ge 2 ] && [ -n "$2" ] || die "$1 needs a value"; }
 while [ $# -gt 0 ]; do
@@ -46,6 +52,9 @@ while [ $# -gt 0 ]; do
     --link) need_val "$@"; LINK_DIR="$2"; shift 2 ;;
     --node) need_val "$@"; NODE_BIN="$2"; shift 2 ;;
     --migrate-from) need_val "$@"; MIGRATE_FROM="$2"; shift 2 ;;
+    --firefox) FIREFOX=1; shift ;;
+    --firefox-extension-dir) need_val "$@"; FIREFOX=1; FX_DIR="$2"; shift 2 ;;
+    --firefox-nm-dir) need_val "$@"; FIREFOX=1; FX_NM_LIST="$FX_NM_LIST$2"$'\n'; shift 2 ;;
     -h|--help) usage; exit 0 ;;
     *) echo "error: unknown option $1" >&2; usage >&2; exit 1 ;;
   esac
@@ -188,6 +197,12 @@ MARKER_LINK_DIR=""
 if [ -n "$OLD_MARKER" ]; then
   MARKER_LINK_DIR="$(marker_get "$OLD_MARKER" link_dir)"
   if [ -z "$EXT_DIR" ]; then EXT_DIR="$(marker_get "$OLD_MARKER" extension_dir)"; [ -z "$EXT_DIR" ] || EXT_DIR="$(remap "$EXT_DIR")"; fi
+  # Firefox, once set up, stays set up.
+  MARKER_FX_DIR="$(marker_get "$OLD_MARKER" firefox_extension_dir)"
+  if [ -n "$MARKER_FX_DIR" ]; then
+    FIREFOX=1
+    if [ -z "$FX_DIR" ]; then FX_DIR="$(remap "$MARKER_FX_DIR")"; fi
+  fi
 fi
 # The ID Chrome already knows must survive the upgrade.
 EXPECT_ID=""
@@ -208,6 +223,19 @@ EXT_DIR="$(canon "$EXT_DIR")"
 EXT_CHECK="$EXT_DIR"
 case "$EXT_DIR" in "$PREFIX"/*) if [ "$MIGRATE" = 1 ]; then EXT_CHECK="$LEGACY_HOME${EXT_DIR#"$PREFIX"}"; fi ;; esac
 check_target "--extension-dir" "$EXT_CHECK" ext
+
+# The Firefox add-on gets its own folder: Firefox needs a different manifest.json next to the same background.js.
+FX_CHECK=""
+if [ "$FIREFOX" = 1 ]; then
+  [ -n "$FX_DIR" ] || FX_DIR="$PREFIX/firefox-extension"
+  FX_DIR="$(canon "$FX_DIR")"
+  [ "$FX_DIR" != "$SRC/extension" ] || die "--firefox-extension-dir must not be the repo's own extension/ folder"
+  [ "$FX_DIR" != "$PREFIX" ] || die "--firefox-extension-dir must differ from --prefix"
+  [ "$FX_DIR" != "$EXT_DIR" ] || die "--firefox-extension-dir must differ from the Chrome extension folder ($EXT_DIR)"
+  FX_CHECK="$FX_DIR"
+  case "$FX_DIR" in "$PREFIX"/*) if [ "$MIGRATE" = 1 ]; then FX_CHECK="$LEGACY_HOME${FX_DIR#"$PREFIX"}"; fi ;; esac
+  check_target "--firefox-extension-dir" "$FX_CHECK" ext
+fi
 
 if [ -n "$LINK_DIR" ]; then
   LINK_DIR="$(canon "$LINK_DIR")"
@@ -240,6 +268,13 @@ $ALL_BROWSERS
 EOF
 else
   CLEAN_LIST="$NM_LIST"
+fi
+# Firefox reads native host manifests from its own directory, in its own format (allowed_extensions).
+if [ "$FIREFOX" = 1 ] && [ -z "$FX_NM_LIST" ]; then
+  case "$(uname -s)" in
+    Darwin) FX_NM_LIST="$HOME/Library/Application Support/Mozilla/NativeMessagingHosts"$'\n' ;;
+    Linux)  FX_NM_LIST="$HOME/.mozilla/native-messaging-hosts"$'\n' ;;
+  esac
 fi
 
 # ---------- move the previous install (everything above only checked) ----------
@@ -285,6 +320,17 @@ cp -R "$SRC/extension/." "$EXT_DIR/"
   (cd "$SRC/extension" && find . -type f | sed 's|^\./||' | sort)
 } > "$EXT_DIR/$EXT_MARKER"
 rm_file "$EXT_DIR/$LEGACY_EXT_MARKER"
+FX_ID=""
+if [ "$FIREFOX" = 1 ]; then
+  mkdir -p "$FX_DIR"
+  FX_JSON="$("$NODE_BIN" "$SRC/tools/build-firefox.mjs" --out "$FX_DIR")" || die "building the Firefox add-on failed"
+  json_field() { printf '%s' "$FX_JSON" | "$NODE_BIN" -e 'let s="";process.stdin.on("data",d=>s+=d).on("end",()=>{const v=JSON.parse(s)[process.argv[1]];console.log(Array.isArray(v)?v.join("\n"):v)})' "$1"; }
+  FX_ID="$(json_field id)"
+  {
+    echo "# Grok Bot Extension folder (Firefox). Files installed here (uninstall.sh removes only these):"
+    json_field files
+  } > "$FX_DIR/$EXT_MARKER"
+fi
 umask 077
 
 q() { printf '%q' "$1"; }
@@ -310,6 +356,7 @@ product=grok-bot-extension
 version=$VERSION
 extension_dir=$EXT_DIR
 link_dir=$LINK_DIR
+firefox_extension_dir=$FX_DIR
 EOF
 
 # ---------- key, extension ID, native host manifests ----------
@@ -320,6 +367,14 @@ done <<EOF
 $NM_LIST
 EOF
 if [ -n "$EXPECT_ID" ]; then set -- "$@" --expect-id "$EXPECT_ID"; fi
+if [ "$FIREFOX" = 1 ]; then
+  set -- "$@" --firefox-id "$FX_ID"
+  while IFS= read -r d; do
+    if [ -n "$d" ]; then set -- "$@" --firefox-nm-dir "$d"; fi
+  done <<EOF
+$FX_NM_LIST
+EOF
+fi
 umask 022
 RESULT="$("$NODE_BIN" "$PREFIX/tools/setup.mjs" --home "$PREFIX" --ext-dir "$EXT_DIR" --host-path "$PREFIX/host/host.sh" "$@")" ||
   die "setup failed; the extension ID was not changed"
@@ -357,6 +412,13 @@ while IFS= read -r d; do
 done <<EOF
 $NM_LIST
 EOF
+if [ "$FIREFOX" = 1 ]; then
+  while IFS= read -r d; do
+    if [ -n "$d" ]; then echo "  Firefox host: $d/$HOST_NAME.json"; fi
+  done <<EOF
+$FX_NM_LIST
+EOF
+fi
 if [ "$MIGRATE" = 1 ] && [ "$EXT_CHECK" != "$EXT_DIR" ]; then
   RELOAD_HINT="The extension folder moved: remove the old card in chrome://extensions, then Load unpacked from the folder above (same ID)."
 else
@@ -371,6 +433,22 @@ Last step (manual, in Chrome):
      $RELOAD_HINT
 Then run:  $PREFIX/bin/$CLI_NAME status
 
+EOF
+if [ "$FIREFOX" = 1 ]; then
+  cat <<EOF
+Firefox (manual):
+  1. Open about:debugging#/runtime/this-firefox
+  2. Click "Load Temporary Add-on..." and choose:  $FX_DIR/manifest.json
+     (Firefox removes temporary add-ons when it quits; README "Firefox" shows how to keep it installed.)
+  3. Check the add-on ID is:                       $FX_ID
+     Already loaded? Click its Reload button instead.
+  Then run:  $PREFIX/bin/$CLI_NAME status
+
+FIREFOX_EXTENSION_DIR=$FX_DIR
+FIREFOX_EXTENSION_ID=$FX_ID
+EOF
+fi
+cat <<EOF
 EXTENSION_DIR=$EXT_DIR
 EXTENSION_ID=$ID
 EOF

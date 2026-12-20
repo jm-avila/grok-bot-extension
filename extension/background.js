@@ -1,4 +1,4 @@
-// Grok Bot Extension service worker:
+// Grok Bot Extension background (Chrome: MV3 service worker; Firefox: MV3 event page, same file):
 // native messaging <-> chrome.debugger (CDP) / tabs / scripting.
 //
 // Safety model (see README "Safety model"):
@@ -6,6 +6,12 @@
 //   except status is refused until the user clicks the toolbar button again.
 // - Commands that read or act on a tab only work on tabs the agent opened with `open`, unless the
 //   request carries force: true (CLI --force / GROK_CHROME_FORCE=1).
+//
+// Engines (see README "Firefox"):
+// - 'cdp' (Chrome and other Chromium browsers): chrome.debugger gives trusted mouse/keyboard input, eval that
+//   ignores the page's CSP, and screenshots of background tabs.
+// - 'dom' (Firefox, which has no debugger API): the same commands run through chrome.scripting (synthetic DOM
+//   events, execCommand text insertion, eval in the page's MAIN world) and tabs.captureTab for screenshots.
 const HOST = 'com.grok.chrome_bridge';
 const PROTOCOL = 2;
 const IDLE_DETACH_MS = 60000;
@@ -29,12 +35,20 @@ const GROUP_TIMEOUT_MS = 2500; // a grouping call that never answers must not ho
 const OVERLAY_LABELS = { activate: 'Focused', text: 'Reading page', snapshot: 'Scanning page', eval: 'Running script', press: 'Pressing keys' };
 // Commands limited to agent-opened tabs unless forced. tabs, status (ping) and open always work.
 const OWNED_ONLY = new Set(['goto', 'close', 'activate', 'text', 'snapshot', 'click', 'type', 'press', 'eval', 'screenshot']);
+// The debugger API exists in Chromium browsers only.
+const HAS_CDP = !!(chrome.debugger && typeof chrome.debugger.attach === 'function');
+const ENGINE = HAS_CDP ? 'cdp' : 'dom';
+const ALL_URLS = { origins: ['<all_urls>'] };
 
 let port = null;
 let reconnectTimer = null;
 let reconnectDelay = RECONNECT_MIN_MS;
 let lastError = '';
 let standby = false;
+// Whether "<all_urls>" is granted. Firefox lets the user withhold or revoke "Access your data for all websites", and
+// Chrome's site-access setting ("On click", "On specific sites") narrows it; without it page scripts fail.
+let hostAccess = true;
+let askedAccess = false; // the toolbar button asks for it once per background lifetime, then pauses as usual
 
 // ---------- persisted state (chrome.storage.session survives service-worker restarts) ----------
 const state = { paused: false, agentTabs: new Set() };
@@ -66,6 +80,7 @@ function updateBadge() {
   let text, color, title;
   if (state.paused) { text = 'OFF'; color = '#888888'; title = NAME + ': paused by you. Click to let the agent work again.'; }
   else if (!port) { text = '!'; color = '#d93025'; title = NAME + ': native host not connected' + (lastError ? ' (' + lastError + ')' : '') + '. Re-run install.sh, then reload the extension.'; }
+  else if (!hostAccess) { text = '!'; color = '#e37400'; title = NAME + ': needs access to websites to read and drive tabs. Click to allow it.'; }
   else if (standby) { text = 'IDLE'; color = '#888888'; title = NAME + ': another browser or profile is serving the agent socket.'; }
   else { text = 'ON'; color = '#188038'; title = NAME + ': the agent can drive tabs it opened. Click to pause.'; }
   try {
@@ -74,10 +89,28 @@ function updateBadge() {
     chrome.action.setTitle({ title });
   } catch (e) { /* action API missing in very old builds */ }
 }
-chrome.action.onClicked.addListener(async () => {
-  await ready;
-  await setPaused(!state.paused);
+chrome.action.onClicked.addListener(() => {
+  // Firefox only (Chrome users manage site access in its own menu). Asked once, so a dismissed prompt never takes the
+  // pause button away. No await before this: Firefox allows permissions.request() only synchronously in the handler.
+  if (!HAS_CDP && !hostAccess && !askedAccess && !state.paused && chrome.permissions && typeof chrome.permissions.request === 'function') {
+    askedAccess = true;
+    return Promise.resolve(chrome.permissions.request(ALL_URLS))
+      .then((granted) => { hostAccess = !!granted; updateBadge(); }, (e) => console.warn('permission request failed', e));
+  }
+  return ready.then(() => setPaused(!state.paused));
 });
+
+// ---------- host permission ("Access your data for all websites") ----------
+async function checkHostAccess() {
+  if (!chrome.permissions || typeof chrome.permissions.contains !== 'function') return;
+  try { hostAccess = !!(await chrome.permissions.contains(ALL_URLS)); } catch (e) { return; }
+  updateBadge();
+}
+if (chrome.permissions && chrome.permissions.onAdded) {
+  chrome.permissions.onAdded.addListener(checkHostAccess);
+  chrome.permissions.onRemoved.addListener(checkHostAccess);
+}
+checkHostAccess();
 
 // ---------- native host connection, with exponential backoff ----------
 function scheduleReconnect() {
@@ -101,8 +134,10 @@ function connect() {
   }
   port = p;
   p.onMessage.addListener(onMessage);
-  p.onDisconnect.addListener(() => {
-    lastError = (chrome.runtime.lastError && chrome.runtime.lastError.message) || 'disconnected';
+  p.onDisconnect.addListener((dp) => {
+    // Chrome reports why in runtime.lastError, Firefox in port.error.
+    const err = (dp && dp.error) || p.error || chrome.runtime.lastError;
+    lastError = (err && err.message) || 'disconnected';
     console.warn('native host disconnected:', lastError);
     if (port === p) port = null;
     standby = false;
@@ -136,9 +171,11 @@ function bump(tabId) {
 async function detach(tabId) {
   clearTimeout(attached.get(tabId));
   attached.delete(tabId);
+  if (!HAS_CDP) return;
   try { await chrome.debugger.detach({ tabId }); } catch (e) {}
 }
 async function doAttach(tabId) {
+  if (!HAS_CDP) throw new Error('this browser has no debugger API');
   try {
     await chrome.debugger.attach({ tabId }, '1.3');
   } catch (e) {
@@ -163,7 +200,7 @@ async function ensureAttached(tabId) {
   await p;
   if (state.paused) { await detach(tabId); throw new Error(pausedMessage()); }
 }
-chrome.debugger.onDetach.addListener((src, reason) => {
+if (HAS_CDP) chrome.debugger.onDetach.addListener((src, reason) => {
   if (src.tabId != null) { clearTimeout(attached.get(src.tabId)); attached.delete(src.tabId); }
   if (reason === 'canceled_by_user') {
     console.warn('debugging canceled by the user: pausing');
@@ -183,6 +220,7 @@ chrome.tabs.onRemoved.addListener((tabId) => {
 
 // After a service-worker restart the in-memory map is empty: drop debugger sessions left behind.
 async function cleanupOrphans() {
+  if (!HAS_CDP) return;
   try {
     const targets = await chrome.debugger.getTargets();
     for (const t of targets) {
@@ -226,16 +264,41 @@ async function cdp(ctx, tabId, method, params) {
     throw e;
   }
 }
-async function run(ctx, tabId, func, args) {
+// world: 'ISOLATED' (default, the extension's content-script world) or 'MAIN' (the page's own JavaScript world).
+async function run(ctx, tabId, func, args, world) {
   if (state.paused) throw new Error(pausedMessage());
   const ms = remaining(ctx, SCRIPT_STEP_MS);
-  const res = await withTimeout(chrome.scripting.executeScript({ target: { tabId }, func, args: args || [] }), ms, 'page script');
-  return res && res[0] ? res[0].result : undefined;
+  const details = { target: { tabId }, func, args: args || [] };
+  if (world) details.world = world;
+  const res = await withTimeout(chrome.scripting.executeScript(details), ms, 'page script');
+  const r = res && res[0];
+  // Firefox reports an exception thrown by the injected function in InjectionResult.error.
+  if (r && r.error) throw new Error(String((r.error && r.error.message) || r.error));
+  return r ? r.result : undefined;
+}
+// Screenshot without the debugger (Firefox): tabs.captureTab also captures background tabs; captureVisibleTab only
+// the selected tab of a window. Returns base64 PNG data.
+async function captureTab(ctx, tabId) {
+  if (state.paused) throw new Error(pausedMessage());
+  const ms = remaining(ctx, CDP_STEP_MS);
+  let url;
+  if (typeof chrome.tabs.captureTab === 'function') {
+    url = await withTimeout(chrome.tabs.captureTab(tabId, { format: 'png' }), ms, 'captureTab');
+  } else {
+    const t = await chrome.tabs.get(tabId);
+    if (!t.active) throw new Error('this browser can only capture the selected tab of a window; run activate first');
+    url = await withTimeout(chrome.tabs.captureVisibleTab(t.windowId, { format: 'png' }), ms, 'captureVisibleTab');
+  }
+  const s = String(url || '');
+  const i = s.indexOf(',');
+  if (!s.startsWith('data:image/png') || i < 0) throw new Error('screenshot failed: unexpected capture result');
+  return s.slice(i + 1);
 }
 
 // ---------- helpers ----------
 function pausedMessage() {
-  return 'paused by the user (Cancel on the debugging bar, or the toolbar button). Ask the user to click the ' + NAME + ' toolbar button to resume.';
+  return 'paused by the user (' + (HAS_CDP ? 'Cancel on the debugging bar, or the toolbar button' : 'the toolbar button') +
+    '). Ask the user to click the ' + NAME + ' toolbar button to resume.';
 }
 function tid(args) {
   const t = Number(args.tabId);
@@ -461,6 +524,126 @@ function pageSetValue(selector, text) {
   return true;
 }
 
+// ---------- page functions for the 'dom' engine (no debugger: Firefox) ----------
+// The events these send are untrusted (event.isTrusted === false). Pages that check it, popup blockers and
+// browser shortcuts ignore them; README "Firefox" lists the differences.
+
+// The pointer and mouse sequence of a real left click at (x, y), then el.click() for the default action
+// (follow a link, submit, toggle a checkbox). Returns false if nothing matches.
+function pageSynthClick(selector, x, y) {
+  const el = document.querySelector(selector);
+  if (!el) return false;
+  const base = { bubbles: true, cancelable: true, composed: true, view: window, clientX: x, clientY: y, screenX: x, screenY: y, button: 0, detail: 1 };
+  const P = typeof PointerEvent === 'function' ? PointerEvent : MouseEvent;
+  const ptr = (type, buttons) => el.dispatchEvent(new P(type, Object.assign({ pointerId: 1, pointerType: 'mouse', isPrimary: true, buttons }, base)));
+  const mouse = (type, buttons) => el.dispatchEvent(new MouseEvent(type, Object.assign({ buttons }, base)));
+  ptr('pointerover', 0); mouse('mouseover', 0); ptr('pointermove', 0); mouse('mousemove', 0);
+  ptr('pointerdown', 1);
+  if (mouse('mousedown', 1)) {
+    // A real mousedown focuses the nearest focusable ancestor.
+    const f = el.closest('a[href],button,input,select,textarea,summary,[tabindex],[contenteditable=""],[contenteditable="true"]');
+    if (f && typeof f.focus === 'function' && document.activeElement !== f) f.focus({ preventScroll: true });
+  }
+  ptr('pointerup', 0); mouse('mouseup', 0);
+  el.click();
+  return true;
+}
+// Inserts text at the caret of the focused field like typing does (beforeinput/input events, undo history).
+// Returns true if inserted, false if the browser refused (the caller then sets the value), null if no element.
+function pageInsertText(selector, text) {
+  const el = document.querySelector(selector);
+  if (!el) return null;
+  const a = document.activeElement;
+  if (a !== el && !el.contains(a)) return false;
+  try { return document.execCommand('insertText', false, text) === true; } catch (e) { return false; }
+}
+// One key press on the focused element: keydown, keypress (text keys), keyup, plus the browser's default action,
+// which untrusted events don't trigger: insert text, delete, new line, submit the form, click, move focus, scroll.
+// k comes from parseKey(). Returns { action } naming what was done besides the events.
+function pagePress(k) {
+  const mods = k.modifiers || 0;
+  const alt = !!(mods & 1), ctrl = !!(mods & 2), meta = !!(mods & 4), shift = !!(mods & 8);
+  let el = document.activeElement;
+  if (!el || el === document.documentElement) el = document.body || document.documentElement;
+  const init = { key: k.key, code: k.code, keyCode: k.vk, which: k.vk, bubbles: true, cancelable: true, composed: true, altKey: alt, ctrlKey: ctrl, metaKey: meta, shiftKey: shift };
+  const fire = (type, extra) => el.dispatchEvent(new KeyboardEvent(type, Object.assign({}, init, extra || {})));
+  const tag = (el.tagName || '').toLowerCase();
+  // el.type is normalized by the browser (unknown or odd-case types read as 'text').
+  const isInput = tag === 'input' && /^(text|search|email|url|tel|password|number)$/.test(el.type);
+  const editable = isInput || tag === 'textarea' || !!el.isContentEditable;
+  const exec = (cmd, v) => { try { return document.execCommand(cmd, false, v) === true; } catch (e) { return false; } };
+  let action = 'none';
+  const doDefault = () => {
+    if (ctrl || meta || alt) {
+      if ((ctrl || meta) && !alt && k.key.toLowerCase() === 'a') {
+        if (editable && typeof el.select === 'function') el.select(); else exec('selectAll');
+        return 'selectAll';
+      }
+      return 'none'; // other shortcuts belong to the page's own handlers, or to the browser (not reachable)
+    }
+    if (k.key === 'Enter') {
+      if (tag === 'textarea') return exec('insertText', '\n') ? 'newline' : 'none';
+      if (el.isContentEditable) return exec(shift ? 'insertLineBreak' : 'insertParagraph') ? 'newline' : 'none';
+      if (isInput && el.form) {
+        // Implicit submission: the form's default button (first submit button, also one outside the <form> with
+        // form=...). A disabled default button means no submission, as in a browser.
+        const submit = Array.from(el.form.elements).find((n) => /^(submit|image)$/.test(n.type));
+        if (submit) { if (submit.disabled) return 'none'; submit.click(); return 'submit'; }
+        if (typeof el.form.requestSubmit === 'function') el.form.requestSubmit(); else el.form.submit();
+        return 'submit';
+      }
+      if (/^(a|button|summary)$/.test(tag) || el.getAttribute('role') === 'button' || el.getAttribute('role') === 'link') { el.click(); return 'click'; }
+      return 'none';
+    }
+    if (k.key === ' ' && !editable && (/^(button|summary)$/.test(tag) || (tag === 'input' && /^(checkbox|radio|button|submit|reset)$/.test(el.type)) || el.getAttribute('role') === 'button')) {
+      el.click();
+      return 'click';
+    }
+    if (editable && k.text) return exec('insertText', k.text) ? 'insertText' : 'none';
+    if (editable && (k.key === 'Backspace' || k.key === 'Delete')) return exec(k.key === 'Backspace' ? 'delete' : 'forwardDelete') ? 'delete' : 'none';
+    if (k.key === 'Tab') {
+      const q = 'a[href],button,input:not([type=hidden]),select,textarea,summary,iframe,[contenteditable=""],[contenteditable="true"],[tabindex]';
+      const list = Array.from(document.querySelectorAll(q)).filter((n) => !n.disabled && n.tabIndex >= 0 && n.getClientRects().length > 0);
+      if (!list.length) return 'none';
+      const i = list.indexOf(el);
+      const next = list[(i < 0 ? (shift ? list.length - 1 : 0) : (i + (shift ? -1 : 1) + list.length) % list.length)];
+      next.focus();
+      return 'focus';
+    }
+    if (!editable) {
+      const page = Math.max(40, innerHeight * 0.9);
+      const by = { ArrowDown: [0, 40], ArrowUp: [0, -40], ArrowRight: [40, 0], ArrowLeft: [-40, 0], PageDown: [0, page], PageUp: [0, -page], ' ': [0, shift ? -page : page] }[k.key];
+      if (by) { scrollBy(by[0], by[1]); return 'scroll'; }
+      if (k.key === 'Home' || k.key === 'End') { scrollTo(scrollX, k.key === 'Home' ? 0 : document.documentElement.scrollHeight); return 'scroll'; }
+    }
+    return 'none';
+  };
+  if (fire('keydown')) {
+    // keypress is deprecated but still what some sites listen to for Enter and characters.
+    const pressOk = !(k.text && !ctrl && !meta && !alt) || fire('keypress', { charCode: k.text.charCodeAt(0) });
+    if (pressOk) action = doDefault();
+  }
+  fire('keyup');
+  return { action };
+}
+// Runs in the page's MAIN world (like Runtime.evaluate): the script's completion value, promises awaited, returned
+// by value (JSON-safe), or { error }. The page's Content-Security-Policy applies to eval here.
+async function pageEval(js) {
+  try {
+    let v = (0, eval)(js);
+    if (v && typeof v.then === 'function') v = await v;
+    const t = typeof v;
+    if (t === 'undefined' || t === 'function' || t === 'symbol' || t === 'bigint') return { value: t === 'undefined' ? 'undefined' : String(v) };
+    if (t === 'number' && !Number.isFinite(v)) return { value: String(v) };
+    try {
+      const s = JSON.stringify(v);
+      return { value: s === undefined ? String(v) : JSON.parse(s) };
+    } catch (e) { return { value: String(v) }; } // circular, or a throwing toJSON
+  } catch (e) {
+    return { error: e && e.message !== undefined ? (e.name ? e.name + ': ' : '') + e.message : String(e) };
+  }
+}
+
 // ---------- visual overlay: Stealth Dart cursor, click ripple, target highlight, viewport frame + badge ----------
 // Serialized into the page's isolated world. It lives in a closed shadow root on <html>, outside <body>, so it never
 // shows up in text (body.innerText) or snapshot (querySelectorAll doesn't pierce shadow roots, and snapshot also skips
@@ -522,8 +705,11 @@ function pageOverlay(op) {
       '.hl{position:fixed;border-radius:8px;box-shadow:0 0 0 2px rgba(56,189,248,.9),0 0 0 6px rgba(56,189,248,.16),0 0 26px rgba(56,189,248,.38);background:rgba(56,189,248,.07)}',
       '@media (prefers-reduced-motion:reduce){.frame::after,.busy .dot{animation:none}.pill{transform:none;transition:opacity .35s ease}.cursor svg{transition:none}}',
     ].join('\n');
-    try { const s = new CSSStyleSheet(); s.replaceSync(css); root.adoptedStyleSheets = [s]; }
-    catch (e) { const st = document.createElement('style'); st.textContent = css; root.appendChild(st); }
+    // Constructed stylesheet first (CSP-friendly). Firefox content scripts may not be able to adopt one: then a <style>.
+    try {
+      const s = new CSSStyleSheet(); s.replaceSync(css); root.adoptedStyleSheets = [s];
+      if (!root.adoptedStyleSheets || root.adoptedStyleSheets.length !== 1) throw new Error('not adopted');
+    } catch (e) { const st = document.createElement('style'); st.textContent = css; root.appendChild(st); }
     const el = (tag, cls, parent) => { const n = document.createElement(tag); if (cls) n.className = cls; (parent || root).appendChild(n); return n; };
     // Stealth Dart (the icon design): white upper facet, slate lower facet, ink outline, cyan core line.
     // Built with createElementNS only (Trusted Types / CSP safe), like the rest of the overlay.
@@ -568,14 +754,21 @@ function pageOverlay(op) {
     a.cancel();
     return pos && Number.isFinite(pos.x) && Number.isFinite(pos.y) ? pos : null;
   };
+  // Plays a one-shot animation on `on`, then removes `node`. If the animation can't run (an engine or content-script
+  // quirk), removes it right away: nothing the overlay adds may stay on the page.
+  const thenRemove = (on, node, frames, opts) => {
+    let a = null;
+    try { a = on.animate(frames, opts); } catch (e) {}
+    if (!a || !a.finished) { node.remove(); return; }
+    a.finished.then(() => node.remove(), () => node.remove());
+  };
   const close = () => {
     clearTimeout(g.idleTimer);
     clearTimeout(g.busyTimer);
     host.id = ID + '-closing';
     host.__grokChrome = null;
     if (unseen) { host.remove(); return; }
-    const a = g.wrap.animate([{ opacity: 1 }, { opacity: 0 }], { duration: 260, easing: 'ease-out', fill: 'forwards' });
-    a.finished.then(() => host.remove(), () => host.remove());
+    thenRemove(g.wrap, host, [{ opacity: 1 }, { opacity: 0 }], { duration: 260, easing: 'ease-out', fill: 'forwards' });
   };
   clearTimeout(g.idleTimer);
   if (op.kind !== 'remove') g.idleTimer = setTimeout(close, SELF_REMOVE_MS);
@@ -604,11 +797,10 @@ function pageOverlay(op) {
     b.style.left = (r.left - pad) + 'px'; b.style.top = (r.top - pad) + 'px';
     b.style.width = (r.width + pad * 2) + 'px'; b.style.height = (r.height + pad * 2) + 'px';
     g.fx.appendChild(b);
-    const a = b.animate([
+    thenRemove(b, b, [
       { opacity: 0, transform: 'scale(1.06)' }, { opacity: 1, transform: 'scale(1)', offset: 0.18 },
       { opacity: 1, transform: 'scale(1)', offset: 0.7 }, { opacity: 0, transform: 'scale(1)' },
     ], { duration: reduce ? 400 : 900, easing: 'ease-out' });
-    a.finished.then(() => b.remove(), () => b.remove());
   };
   const ripple = (x, y) => {
     if (unseen) return;
@@ -616,7 +808,7 @@ function pageOverlay(op) {
       const n = document.createElement('div');
       n.className = cls; n.style.left = x + 'px'; n.style.top = y + 'px';
       g.fx.appendChild(n);
-      n.animate(frames, opts).finished.then(() => n.remove(), () => n.remove());
+      thenRemove(n, n, frames, opts);
     };
     if (reduce) { mk('core', [{ opacity: 1 }, { opacity: 0 }], { duration: 300 }); return; }
     mk('core', [{ transform: 'scale(.4)', opacity: 1 }, { transform: 'scale(1.2)', opacity: 0.9, offset: 0.3 }, { transform: 'scale(.6)', opacity: 0 }], { duration: 420, easing: 'ease-out' });
@@ -657,7 +849,7 @@ function pageOverlay(op) {
         const t = i / 12, u = 1 - t;
         frames.push({ transform: at(u * u * fromX + 2 * u * t * cx + t * t * x, u * u * fromY + 2 * u * t * cy + t * t * y) });
       }
-      g.glide = g.cursor.animate(frames, { duration: ms, easing: GLIDE_EASE });
+      try { g.glide = g.cursor.animate(frames, { duration: ms, easing: GLIDE_EASE }); } catch (e) { return 0; } // already placed: no glide to wait for
       return ms;
     }
     case 'click': {
@@ -750,6 +942,7 @@ const handlers = {
       pong: true, version: chrome.runtime.getManifest().version, protocol: PROTOCOL, paused: state.paused,
       attachedTabs: Array.from(attached.keys()), agentTabs: Array.from(state.agentTabs),
       browser: (typeof navigator !== 'undefined' && navigator.userAgent) || '', extensionId: chrome.runtime.id,
+      engine: ENGINE, hostAccess,
     };
   },
   async tabs() { return (await chrome.tabs.query({})).map(tabInfo); },
@@ -762,7 +955,8 @@ const handlers = {
     const w = waitLoad(t.id);
     // The load may have finished before the listener was registered.
     const now = await chrome.tabs.get(t.id).catch(() => null);
-    if (now && now.status === 'complete') w.done({ timedOut: false });
+    // Firefox reports the initial about:blank as 'complete' before navigating: that is not the page loading.
+    if (now && now.status === 'complete' && (now.url !== 'about:blank' || a.url === 'about:blank')) w.done({ timedOut: false });
     const r = await w.promise;
     await grouping;
     await overlay(ctx, t.id, { kind: 'show', label: 'Ready' });
@@ -807,6 +1001,11 @@ const handlers = {
       c = (await run(ctx, tabId, pageCenter, [a.selector])) || c;
     }
     await overlay(ctx, tabId, { kind: 'click', x: c.x, y: c.y, rect: c.rect, label: 'Clicking' });
+    if (!HAS_CDP) {
+      // Firefox: synthetic pointer/mouse events on the element itself, then its default action.
+      if (!(await run(ctx, tabId, pageSynthClick, [a.selector, c.x, c.y]))) throw new Error('no element matches ' + a.selector);
+      return { method: 'dom', x: c.x, y: c.y, tag: c.tag, covered: !c.ok };
+    }
     if (c.ok) {
       try {
         const base = { x: c.x, y: c.y, button: 'left', clickCount: 1 };
@@ -836,6 +1035,12 @@ const handlers = {
     const f = await run(ctx, tabId, pageFocus, [a.selector]);
     if (f === null) throw new Error('no element matches ' + a.selector);
     if (!text) return { method: 'none', focused: f, chars: 0, cleared: !!a.clear };
+    if (!HAS_CDP) {
+      const inserted = await run(ctx, tabId, pageInsertText, [a.selector, text]);
+      if (inserted === null) throw new Error('no element matches ' + a.selector);
+      if (!inserted && !(await run(ctx, tabId, pageSetValue, [a.selector, text]))) throw new Error('cannot insert text into ' + a.selector);
+      return { method: 'dom', focused: f, chars: text.length, cleared: !!a.clear };
+    }
     try {
       await cdp(ctx, tabId, 'Input.insertText', { text });
       return { method: 'cdp', focused: f, chars: text.length, cleared: !!a.clear };
@@ -849,6 +1054,10 @@ const handlers = {
   async press(a, ctx) {
     const tabId = tid(a);
     const k = parseKey(a.key);
+    if (!HAS_CDP) {
+      const r = await run(ctx, tabId, pagePress, [k]);
+      return { pressed: a.key, method: 'dom', action: (r && r.action) || 'none' };
+    }
     const base = { key: k.key, code: k.code, windowsVirtualKeyCode: k.vk, nativeVirtualKeyCode: k.vk, modifiers: k.modifiers };
     await cdp(ctx, tabId, 'Input.dispatchKeyEvent', Object.assign({ type: k.text ? 'keyDown' : 'rawKeyDown' }, base, k.text ? { text: k.text, unmodifiedText: k.text } : {}));
     await cdp(ctx, tabId, 'Input.dispatchKeyEvent', Object.assign({ type: 'keyUp' }, base));
@@ -857,6 +1066,15 @@ const handlers = {
   async eval(a, ctx) {
     const tabId = tid(a);
     if (!a.js) throw new Error('js required');
+    if (!HAS_CDP) {
+      const r = await run(ctx, tabId, pageEval, [String(a.js)], 'MAIN');
+      if (!r) throw new Error('evaluation failed (no result from the page)');
+      if (r.error !== undefined) {
+        const csp = /CSP|Content.Security.Policy|unsafe-eval/i.test(r.error);
+        throw new Error(r.error + (csp ? " (this page's Content-Security-Policy forbids eval; in Firefox eval runs as page script. Use text, snapshot, click or type instead)" : ''));
+      }
+      return r.value === undefined ? null : r.value;
+    }
     const r = await cdp(ctx, tabId, 'Runtime.evaluate', { expression: String(a.js), returnByValue: true, awaitPromise: true, userGesture: true });
     if (r.exceptionDetails) {
       const d = r.exceptionDetails;
@@ -875,6 +1093,7 @@ const handlers = {
       } catch (e) { if (ctx.cancelled) throw e; }
     }
     try {
+      if (!HAS_CDP) return { format: 'png', data: await captureTab(ctx, tabId) };
       const r = await cdp(ctx, tabId, 'Page.captureScreenshot', { format: 'png', fromSurface: true });
       return { format: 'png', data: r.data };
     } finally {
@@ -920,7 +1139,9 @@ async function onMessage(msg) {
     }
     reply = { id, ok: true, result: await h(args, ctx) };
   } catch (e) {
-    reply = { id, ok: false, error: String((e && e.message) || e) };
+    let error = String((e && e.message) || e);
+    if (!hostAccess && cmd !== 'ping') error += ' (' + NAME + ' has no access to websites: ask the user to click its toolbar button and allow it)';
+    reply = { id, ok: false, error };
   } finally {
     inflight.delete(id);
   }

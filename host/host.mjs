@@ -1,11 +1,11 @@
 // Grok Bot Extension native messaging host:
-// Chrome stdio (length-prefixed JSON) <-> Unix socket ($GROK_CHROME_HOME, default ~/.grok-chrome).
+// browser stdio (Chrome or Firefox, length-prefixed JSON) <-> Unix socket ($GROK_CHROME_HOME, default ~/.grok-chrome).
 import net from 'node:net';
 import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import {
-  PROTOCOL, VERSION, encodeFrame, FrameDecoder, LineDecoder, validateRequest, resolveHome, secureDir, rotateLog,
+  PROTOCOL, VERSION, encodeFrame, FrameDecoder, LineDecoder, validateRequest, resolveHome, secureDir, rotateLog, callerOf,
 } from './protocol.mjs';
 
 const REQ_TIMEOUT_MS = 90000;
@@ -17,7 +17,7 @@ export function main() {
   const LOG = path.join(DIR, 'host.log');
   const STANDBY_MS = Number(process.env.GROK_CHROME_STANDBY_RETRY_MS) || 5000;
   const startedAt = new Date().toISOString();
-  const origin = process.argv[2] || '?';
+  const origin = callerOf(process.argv.slice(2));
 
   let shuttingDown = false;
   let logLines = 0;
@@ -109,8 +109,8 @@ export function main() {
     const extProtocol = extHello ? Number(extHello.protocol) || 1 : 0;
     if (extProtocol < PROTOCOL) {
       writeClient(sock, { id, ok: false, error: extHello
-        ? 'the loaded extension is outdated (protocol ' + extProtocol + ', host needs ' + PROTOCOL + '): re-run install.sh and click reload on the extension card in chrome://extensions'
-        : 'the extension has not connected yet; try again, or reload it in chrome://extensions' });
+        ? 'the loaded extension is outdated (protocol ' + extProtocol + ', host needs ' + PROTOCOL + '): re-run install.sh and reload the extension (chrome://extensions, or about:debugging in Firefox)'
+        : 'the extension has not connected yet; try again, or reload it (chrome://extensions, or about:debugging in Firefox)' });
       return;
     }
     try {

@@ -13,7 +13,7 @@ The CLI is `~/.grok-chrome/bin/grok-chrome`. It may also be on PATH as `grok-chr
 E=~/.grok-chrome/bin/grok-chrome; $E status && $E tabs
 ~~~
 
-- Exit 2 (not connected): ask the user to enable or reload **Grok Bot Extension** in chrome://extensions.
+- Exit 2 (not connected): ask the user to enable or reload **Grok Bot Extension** in chrome://extensions (Firefox: about:debugging → Load Temporary Add-on, which Firefox forgets on restart).
 - Exit 3 (paused): the user paused you. Ask them to click the extension's toolbar button when they want you to continue.
 - Otherwise see the troubleshooting table in the repo's README.md.
 
@@ -51,3 +51,11 @@ $E close "$T"
 - Never read out or store passwords, tokens or payment details you see.
 - If your tools run on another machine, copy screenshots over with your file-transfer tool (Grok Bot: CopyToBox) before viewing them.
 - The yellow "Grok Bot Extension started debugging this browser" bar is expected while you work. Tell the user about it if they haven't seen it before, and that Cancel on it pauses you.
+
+## Firefox
+
+`status` says `engine: dom` when the browser is Firefox. Everything above works, with these differences:
+
+- `click` and `press` send synthetic DOM events. If a site ignores a click, try `press "$T" Enter` on the focused element, or `eval` that calls the site's own handler.
+- `eval` fails on pages whose Content-Security-Policy forbids eval; use `text`, `snapshot`, `click` and `type` there.
+- There is no debugging bar; the toolbar button pauses you. A "no access to websites" warning means the user must click the toolbar button and allow it.

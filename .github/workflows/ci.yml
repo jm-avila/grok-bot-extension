@@ -21,6 +21,16 @@ jobs:
       - name: tests
         run: node --test test/
 
+  firefox-lint:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with: { node-version: 22 }
+      - run: npm run build:firefox
+      # Mozilla's addons-linter. Expected warnings: the guarded chrome.debugger calls (Chrome only) and eval (the eval command).
+      - run: npx --yes web-ext@8 lint --source-dir dist/firefox --no-input
+
   lint:
     runs-on: ubuntu-latest
     steps:

@@ -3,6 +3,7 @@
 // - injects the public key into the copied extension manifest so the extension ID is stable
 // - computes the extension ID the same way Chrome does
 // - writes the native messaging host manifest(s) allowing only that ID
+// - with --firefox-id: also writes Firefox host manifests (--firefox-nm-dir) allowing only that add-on ID
 import fs from 'node:fs';
 import path from 'node:path';
 import crypto from 'node:crypto';
@@ -11,7 +12,7 @@ import { fileURLToPath } from 'node:url';
 export const HOST_NAME = 'com.grok.chrome_bridge';
 
 export function parseArgs(argv) {
-  const o = { nmDirs: [] };
+  const o = { nmDirs: [], firefoxNmDirs: [] };
   for (let i = 0; i < argv.length; i++) {
     const k = argv[i], v = argv[i + 1];
     if (k === '--home') { o.home = v; i++; }
@@ -19,11 +20,15 @@ export function parseArgs(argv) {
     else if (k === '--host-path') { o.hostPath = v; i++; }
     else if (k === '--nm-dir') { o.nmDirs.push(v); i++; }
     else if (k === '--expect-id') { o.expectId = v; i++; }
+    else if (k === '--firefox-id') { o.firefoxId = v; i++; }
+    else if (k === '--firefox-nm-dir') { o.firefoxNmDirs.push(v); i++; }
     else if (k === '--print-id' || k === '--public-key') { o.query = k.slice(2); }
     else throw new Error('unknown arg ' + k);
   }
   if (o.query) { if (!o.home) throw new Error('--home is required'); return o; }
   if (!o.home || !o.extDir || !o.hostPath) throw new Error('--home, --ext-dir and --host-path are required');
+  if (o.firefoxNmDirs.length && !o.firefoxId) throw new Error('--firefox-nm-dir needs --firefox-id');
+  if (o.firefoxId && !GECKO_ID_RE.test(o.firefoxId)) throw new Error('--firefox-id ' + o.firefoxId + ' is not a valid add-on ID');
   return o;
 }
 
@@ -67,6 +72,9 @@ export function withKey(manifest, der) {
   return out;
 }
 
+// Firefox add-on IDs: email-like, or a {GUID}.
+const GECKO_ID_RE = /^([a-zA-Z0-9._-]*@[a-zA-Z0-9._-]+|\{[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}\})$/;
+
 export function hostManifest(id, hostPath) {
   return {
     name: HOST_NAME,
@@ -75,6 +83,28 @@ export function hostManifest(id, hostPath) {
     type: 'stdio',
     allowed_origins: ['chrome-extension://' + id + '/'],
   };
+}
+
+// Firefox reads the same host name from its own directory, and allows callers by add-on ID instead of origin.
+export function firefoxHostManifest(addonId, hostPath) {
+  return {
+    name: HOST_NAME,
+    description: 'Grok Bot Extension native host',
+    path: hostPath,
+    type: 'stdio',
+    allowed_extensions: [addonId],
+  };
+}
+
+function writeHostManifests(dirs, manifest) {
+  const written = [];
+  for (const dir of dirs) {
+    fs.mkdirSync(dir, { recursive: true });
+    const f = path.join(dir, HOST_NAME + '.json');
+    fs.writeFileSync(f, JSON.stringify(manifest, null, 2) + '\n');
+    written.push(f);
+  }
+  return written;
 }
 
 export function main(argv = process.argv.slice(2)) {
@@ -93,15 +123,10 @@ export function main(argv = process.argv.slice(2)) {
   const m = JSON.parse(fs.readFileSync(mPath, 'utf8'));
   fs.writeFileSync(mPath, JSON.stringify(withKey(m, der), null, 2) + '\n');
 
-  const written = [];
-  for (const dir of o.nmDirs) {
-    fs.mkdirSync(dir, { recursive: true });
-    const f = path.join(dir, HOST_NAME + '.json');
-    fs.writeFileSync(f, JSON.stringify(hostManifest(id, o.hostPath), null, 2) + '\n');
-    written.push(f);
-  }
+  const written = writeHostManifests(o.nmDirs, hostManifest(id, o.hostPath));
+  const firefoxWritten = o.firefoxId ? writeHostManifests(o.firefoxNmDirs, firefoxHostManifest(o.firefoxId, o.hostPath)) : [];
   fs.writeFileSync(path.join(o.home, 'extension-id.txt'), id + '\n');
-  console.log(JSON.stringify({ id, keyCreated: created, key: pemPath, manifest: mPath, nativeHostManifests: written }));
+  console.log(JSON.stringify({ id, keyCreated: created, key: pemPath, manifest: mPath, nativeHostManifests: written, firefoxId: o.firefoxId, firefoxNativeHostManifests: firefoxWritten }));
 }
 
 // Run main() only when executed directly (realpath: macOS /var -> /private/var, symlinked prefixes).

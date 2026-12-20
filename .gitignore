@@ -6,3 +6,4 @@ bridge.sock
 node_modules/
 extension-id.txt
 .DS_Store
+dist/
